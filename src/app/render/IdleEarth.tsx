@@ -380,7 +380,7 @@ function LiveEarth({
     <>
       <group ref={globe}>
         <group ref={sky}>
-          <Stars seed={7} utcMs={utc} />
+          <Stars seed={7} utcMs={utc} faint={4800} />
           <Sun direction={sun} visible={sunVisible.current} />
         </group>
         <Moon position={moonPosition(utc)} sun={sun} />

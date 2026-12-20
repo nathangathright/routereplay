@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { earthPhase, faceLuminance, labelTone, moonPhase, sunlightAt } from '../src/app/render/sunlight';
+import { earthPhase, moonPhase, sunlightAt } from '../src/app/render/sunlight';
 import type { Vec3 } from '../src/shared/geo/vec';
 
 const SUN: Vec3 = [1, 0, 0];
@@ -42,22 +42,5 @@ describe('phases', () => {
   it('sees a full Moon opposite the Sun', () => {
     expect(moonPhase([0, 0, 0], [-60, 0, 0], SUN)).toBeCloseTo(1);
     expect(moonPhase([0, 0, 0], [60, 0, 0], SUN)).toBeCloseTo(0);
-  });
-});
-
-describe('label tone', () => {
-  const dark: Vec3 = [0, 0, 0];
-  const face = (sunZ: number) => faceLuminance({ sun: [1, 0.98, 0.95], sunZ, moon: dark, moonZ: 0, earth: dark, earthZ: -0.9 });
-
-  it('uses a dark label on a sunlit face and a light one on a face in shadow', () => {
-    expect(labelTone(face(1), null)).toBe('dark');
-    expect(labelTone(face(-1), null)).toBe('light');
-  });
-
-  it('waits slightly past the crossover before switching', () => {
-    expect(labelTone(0.18, 'dark')).toBe('dark');
-    expect(labelTone(0.18, 'light')).toBe('light');
-    expect(labelTone(0.16, 'dark')).toBe('light');
-    expect(labelTone(0.2, 'light')).toBe('dark');
   });
 });

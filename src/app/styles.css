@@ -505,22 +505,13 @@ select:focus-visible {
   transform: scale(0.98);
 }
 
-/*
- * While the landing globe paints the button as a sunlit object (SunlitButton), its body is drawn in WebGL beneath
- * the transparent DOM button, and the label turns light or dark with the light on its face.
- */
+/* The canvas refracts the sky beneath the label. */
 .hero-cta[data-sunlit='true'],
 .hero-cta[data-sunlit='true']:hover {
   background: transparent;
-  transition: color 200ms ease, transform 120ms ease;
-}
-
-.hero-cta[data-sunlit='true'][data-tone='dark'] {
-  color: var(--bg);
-}
-
-.hero-cta[data-sunlit='true'][data-tone='light'] {
-  color: #ffffff;
+  color: white;
+  text-shadow: 0 1px 3px #02040a99;
+  transition: transform 120ms ease;
 }
 
 .hero-cta:focus-visible {

@@ -3,21 +3,7 @@ import { type RefObject, useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
 import { moonPosition } from '../../shared/geo/solar';
 import { type Vec3, normalize, scale, sub } from '../../shared/geo/vec';
-import {
-  EARTH_LIGHT,
-  EARTH_WRAP,
-  type LabelTone,
-  MOON_LIGHT,
-  PAINT_ALBEDO,
-  STARLIGHT,
-  earthPhase,
-  faceLuminance,
-  labelTone,
-  moonPhase,
-  sunlightAt,
-} from './sunlight';
-
-const glsl3 = (c: readonly number[]) => `vec3(${c.map((x) => x.toFixed(4)).join(', ')})`;
+import { EARTH_LIGHT, MOON_LIGHT, earthPhase, moonPhase, sunlightAt } from './sunlight';
 
 const vertex = /* glsl */ `
 uniform vec4 uRect;
@@ -39,28 +25,13 @@ uniform vec3 uMoonColor;
 uniform vec3 uEarthDir;
 uniform vec3 uEarthColor;
 uniform vec2 uTilt;
+uniform float uHover;
 uniform float uPress;
 uniform float uAlpha;
 varying vec2 vPx;
 
-const vec3 ALBEDO = vec3(${PAINT_ALBEDO.toFixed(4)});
-const vec3 STARLIGHT = ${glsl3(STARLIGHT)};
-const float EARTH_WRAP = ${EARTH_WRAP.toFixed(4)};
-
-// Clear-coated paint: a GGX lobe with Schlick Fresnel and Kelemen's visibility approximation.
-vec3 lit(vec3 N, vec3 V, vec3 L, vec3 color, float gloss) {
-  float nl = dot(N, L);
-  if (nl <= 0.0) return vec3(0.0);
-  vec3 H = normalize(L + V);
-  float nh = max(dot(N, H), 0.0);
-  float vh = max(dot(V, H), 0.05);
-  const float a2 = 0.0144; // roughness 0.12
-  float d = nh * nh * (a2 - 1.0) + 1.0;
-  float D = a2 / (3.14159265 * d * d);
-  float F = 0.04 + 0.96 * pow(1.0 - vh, 5.0);
-  float specular = F * D * 0.25 / (vh * vh);
-  return color * nl * (ALBEDO * (1.0 - F) + specular * gloss);
-}
+uniform sampler2D uSky;
+uniform vec2 uOrigin;
 
 void main() {
   vec2 centre = (uRect.xy + uRect.zw) * 0.5;
@@ -73,24 +44,45 @@ void main() {
   float coverage = clamp(0.5 - dist, 0.0, 1.0);
   if (coverage <= 0.0) discard;
 
-  // A flat face with a rounded (quarter-circle) bevel around it, flattened a little when pressed.
-  float bevel = r * 0.62;
-  float t = clamp(1.0 + dist / bevel, 0.0, 1.0) * (1.0 - 0.35 * uPress);
-  vec2 outward = length(q) > 1e-3 ? q / length(q) : vec2(0.0, 1.0);
-  vec3 N = normalize(vec3(outward * t, sqrt(max(1.0 - t * t, 0.0))) + vec3(uTilt * 0.12, 0.0));
-  vec3 V = vec3(0.0, 0.0, 1.0);
+  // Sample the finished frame in display space. Pull rays inward most at
+  // the curved ends, easing back to zero at the silhouette for a continuous
+  // crossing. The slightly different RGB paths split bright pinpoints.
+  vec2 xy = p / halfSize;
+  vec2 outward = q / max(length(q), 0.001);
+  float t = clamp(length(q) / r, 0.0, 1.0);
+  float bend = smoothstep(0.12, 0.94, t) * (1.0 - smoothstep(0.88, 1.0, t));
+  vec2 shift = (outward + 0.09 * uTilt) * r * bend * (0.23 + 0.19 * outward.x * outward.x) * (1.0 - 0.22 * uPress);
+  vec2 size = vec2(textureSize(uSky, 0));
+  vec2 uv = (vPx - uOrigin - shift) / size;
+  vec2 fringe = 0.042 * shift / size;
+  vec3 sky = vec3(texture2D(uSky, uv + fringe).r, texture2D(uSky, uv).g, texture2D(uSky, uv - fringe).b);
 
-  vec3 color = ALBEDO * STARLIGHT;
-  color += lit(N, V, uSunDir, uSunColor, 1.0);
-  color += lit(N, V, uMoonDir, uMoonColor, 3.0);
-  // Earthlight, from the planet behind the button: it reaches the lower rim.
-  color += ALBEDO * uEarthColor * max((dot(N, uEarthDir) + EARTH_WRAP) / (1.0 + EARTH_WRAP), 0.0);
-  // A faint cool edge so the silhouette survives with no light at all.
-  color += STARLIGHT * 1.5 * pow(t, 4.0);
-  color *= 1.0 - 0.06 * uPress;
+  // A uniform tint keeps broad light continuous across the glass. Isolate
+  // pinpoints by comparing them with the light a few pixels away, so stars
+  // can stay bright without carving a dark panel around the label.
+  vec2 stepUV = vec2(0.09 * r) / size;
+  vec3 surround = 0.25 * (texture2D(uSky, uv + stepUV).rgb + texture2D(uSky, uv - stepUV).rgb
+    + texture2D(uSky, uv + vec2(stepUV.x, -stepUV.y)).rgb + texture2D(uSky, uv + vec2(-stepUV.x, stepUV.y)).rgb);
+  float point = 1.0 - smoothstep(0.055, 0.24, dot(surround, vec3(0.2126, 0.7152, 0.0722)));
+  vec3 color = sky * (0.26 + 0.72 * pow(t, 4.0));
+  color += point * max(sky - surround, vec3(0.0)) * 0.88;
+  color += vec3(0.084, 0.106, 0.147) + 0.038 * xy.y;
+  color += uEarthColor * (0.36 + 0.30 * dot(xy, uEarthDir.xy));
+  color += uMoonColor * (0.45 + 0.3 * dot(xy, uMoonDir.xy));
+  vec2 offset = xy - uTilt;
+  color += uHover * (0.024 + 0.075 * exp(-2.2 * dot(offset, offset)));
+  color *= 1.0 - 0.13 * uPress;
 
+  // Thin reflections follow the sky and the pointer along the meniscus.
+  vec2 light = uSunDir.xy + uTilt * 0.32;
+  float glint = smoothstep(0.23, 1.0, dot(outward, light));
+  float sheen = dot(outward, normalize(vec2(-0.56, 0.83) + 0.36 * light));
+  float arc = pow(abs(sheen), 4.0);
+  float rim = smoothstep(0.924, 0.992, t);
+  vec3 reflection = vec3(0.15, 0.19, 0.24) + arc * 0.52 + glint * uSunColor * 0.42;
+  color += reflection * (rim + 0.19 * pow(t, 7.0));
+  color += 0.08 * uSunColor * glint * bend;
   gl_FragColor = vec4(min(color, vec3(1.0)), coverage * uAlpha);
-  #include <colorspace_fragment>
 }
 `;
 
@@ -100,7 +92,7 @@ const toVec3 = (v: THREE.Vector3): Vec3 => [v.x, v.y, v.z];
  * Paints the landing page's button as a physical object floating in front of the camera, lit by the scene:
  * the real Sun (dimmed and reddened as it sets behind the Earth, gone while the planet eclipses it), the Moon at
  * its real phase, and blue earthlight from below. The DOM button stays the real control and keeps its label;
- * this draws the body underneath it, and switches the label between dark and light to stay readable.
+ * this refracts the scene underneath it and keeps the label itself sharp.
  *
  * `sun` is in the Earth's frame and `globe` is the group that turns the Earth's frame into the scene. The body fades
  * with the CSS opacity of `fade` (the hero around the button), which a transition can't apply to the canvas.
@@ -126,6 +118,8 @@ export function SunlitButton({
     () =>
       new THREE.ShaderMaterial({
         uniforms: {
+          uSky: { value: null as THREE.FramebufferTexture | null },
+          uOrigin: { value: new THREE.Vector2() },
           uRect: { value: new THREE.Vector4() },
           uResolution: { value: new THREE.Vector2(1, 1) },
           uSunDir: { value: new THREE.Vector3() },
@@ -135,6 +129,7 @@ export function SunlitButton({
           uEarthDir: { value: new THREE.Vector3() },
           uEarthColor: { value: new THREE.Vector3() },
           uTilt: { value: new THREE.Vector2() },
+          uHover: { value: 0 },
           uPress: { value: 0 },
           uAlpha: { value: 1 },
         },
@@ -148,6 +143,7 @@ export function SunlitButton({
   );
   useEffect(
     () => () => {
+      material.uniforms.uSky!.value?.dispose();
       geometry.dispose();
       material.dispose();
     },
@@ -158,8 +154,7 @@ export function SunlitButton({
   const latest = useRef({ sun, utcMs, sunVisible });
   latest.current = { sun, utcMs, sunVisible };
   const pointer = useRef({ x: 0, y: 0, over: false, down: false });
-  const eased = useRef({ x: 0, y: 0, press: 0 });
-  const tone = useRef<LabelTone | null>(null);
+  const eased = useRef({ x: 0, y: 0, hover: 0, press: 0 });
 
   useEffect(() => {
     const el = target.current;
@@ -198,12 +193,31 @@ export function SunlitButton({
       el.removeEventListener('pointerup', up);
       el.removeEventListener('pointercancel', leave);
       delete el.dataset.sunlit;
-      delete el.dataset.tone;
     };
   }, [target, invalidate]);
 
   const tmp = useMemo(() => ({ v: new THREE.Vector3(), cam: new THREE.Vector3() }), []);
   const mesh = useRef<THREE.Mesh>(null);
+
+  // This transparent mesh draws last. Copy only the patch under it on the GPU,
+  // after tone mapping and before drawing the glass. No copy while chat is open.
+  const capture = (renderer: THREE.WebGLRenderer) => {
+    const u = material.uniforms;
+    const rect = u.uRect!.value as THREE.Vector4;
+    const origin = u.uOrigin!.value as THREE.Vector2;
+    const { width, height } = renderer.domElement;
+    const w = Math.min(width, Math.ceil(rect.z - rect.x + 4));
+    const h = Math.min(height, Math.ceil(rect.w - rect.y + 4));
+    origin.set(THREE.MathUtils.clamp(Math.floor(rect.x) - 2, 0, width - w), THREE.MathUtils.clamp(Math.floor(rect.y) - 2, 0, height - h));
+    let sky = u.uSky!.value as THREE.FramebufferTexture | null;
+    if (!sky || sky.image.width !== w || sky.image.height !== h) {
+      sky?.dispose();
+      sky = new THREE.FramebufferTexture(w, h);
+      sky.minFilter = sky.magFilter = THREE.LinearFilter;
+      u.uSky!.value = sky;
+    }
+    renderer.copyFramebufferToTexture(sky, origin);
+  };
 
   useFrame((_, delta) => {
     const el = target.current;
@@ -233,33 +247,31 @@ export function SunlitButton({
     const sunColor = sunlightAt(observer, s, visible);
     const moonColor = scale(MOON_LIGHT, moonPhase(observer, moon, s));
     const earthColor = scale(EARTH_LIGHT, earthPhase(observer, s));
-    const sunDir = toView(u.uSunDir!.value as THREE.Vector3, s);
-    const moonDir = toView(u.uMoonDir!.value as THREE.Vector3, normalize(sub(moon, observer)));
-    const earthDir = toView(u.uEarthDir!.value as THREE.Vector3, normalize(scale(observer, -1)));
+    toView(u.uSunDir!.value as THREE.Vector3, s);
+    toView(u.uMoonDir!.value as THREE.Vector3, normalize(sub(moon, observer)));
+    toView(u.uEarthDir!.value as THREE.Vector3, normalize(scale(observer, -1)));
     (u.uSunColor!.value as THREE.Vector3).set(...sunColor);
     (u.uMoonColor!.value as THREE.Vector3).set(...moonColor);
     (u.uEarthColor!.value as THREE.Vector3).set(...earthColor);
 
-    // Hovering tips the face toward the pointer; pressing flattens it.
+    // Hovering tips the face toward the pointer; pressing dims it.
     const p = pointer.current;
     const e = eased.current;
     const k = 1 - Math.exp(-Math.min(delta, 0.1) * 14);
     e.x += ((p.over ? p.x : 0) - e.x) * k;
     e.y += ((p.over ? p.y : 0) - e.y) * k;
+    e.hover += (Number(p.over) - e.hover) * k;
     e.press += ((p.down ? 1 : 0) - e.press) * k;
     (u.uTilt!.value as THREE.Vector2).set(e.x, e.y);
+    u.uHover!.value = e.hover;
     u.uPress!.value = e.press;
-    const settling = Math.abs((p.over ? p.x : 0) - e.x) + Math.abs((p.over ? p.y : 0) - e.y) + Math.abs((p.down ? 1 : 0) - e.press) > 0.002;
+    const settling =
+      Math.abs((p.over ? p.x : 0) - e.x) + Math.abs((p.over ? p.y : 0) - e.y) +
+      Math.abs(Number(p.over) - e.hover) + Math.abs(Number(p.down) - e.press) > 0.002;
     if (settling) invalidate(); // keeps easing when the globe only renders on demand
 
-    const face = faceLuminance({ sun: sunColor, sunZ: sunDir.z, moon: moonColor, moonZ: moonDir.z, earth: earthColor, earthZ: earthDir.z });
-    const next = labelTone(face, tone.current);
-    if (next !== tone.current) {
-      tone.current = next;
-      el.dataset.tone = next;
-    }
     if (el.dataset.sunlit !== 'true') el.dataset.sunlit = 'true';
   });
 
-  return <mesh ref={mesh} geometry={geometry} material={material} frustumCulled={false} renderOrder={1000} />;
+  return <mesh ref={mesh} geometry={geometry} material={material} onBeforeRender={capture} frustumCulled={false} renderOrder={1000} />;
 }

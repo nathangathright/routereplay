@@ -65,15 +65,16 @@ void main() {
  * the sky turns, where 1–2 px squares flicker between pixels. Place it at the camera so the stars sit at
  * infinity (no parallax).
  */
-export function Stars({ seed, utcMs, count = 1600 }: { seed: number; utcMs: number; count?: number }) {
+export function Stars({ seed, utcMs, count = 1600, faint = 0 }: { seed: number; utcMs: number; count?: number; faint?: number }) {
   const pixelRatio = useThree((state) => state.gl.getPixelRatio());
   const geometry = useMemo(() => {
     const rand = mulberry32(seed ^ 0x5eed);
-    const positions = new Float32Array(count * 3);
-    const colors = new Float32Array(count * 3);
-    const sigmas = new Float32Array(count);
-    const halos = new Float32Array(count);
-    for (let i = 0; i < count; i++) {
+    const total = count + faint;
+    const positions = new Float32Array(total * 3);
+    const colors = new Float32Array(total * 3);
+    const sigmas = new Float32Array(total);
+    const halos = new Float32Array(total);
+    for (let i = 0; i < total; i++) {
       const z = rand() * 2 - 1;
       const phi = rand() * Math.PI * 2;
       const r = Math.sqrt(1 - z * z);
@@ -83,9 +84,11 @@ export function Stars({ seed, utcMs, count = 1600 }: { seed: number; utcMs: numb
       const magnitude = Math.max(-1, 6.5 + 2 * Math.log10(Math.max(rand(), 1e-6)));
       const rootFlux = Math.sqrt(10 ** (-0.4 * magnitude));
       // The brightness range is squeezed (about 250× in flux to 3× in peak) so faint stars still read.
-      const peak = Math.min(1.6, (1.725 * rootFlux) / (rootFlux + 0.11));
+      // Extend the homepage sky with fainter points for the glass to catch.
+      // Append them so the original constellations and journey renders stay fixed.
+      const peak = i >= count ? 0.12 + rootFlux * 0.08 : Math.min(1.6, (1.725 * rootFlux) / (rootFlux + 0.11));
       sigmas[i] = 0.42 + 0.3 * Math.min(1.6, Math.max(0, (5 - magnitude) / 5));
-      halos[i] = magnitude < 2 ? 0.06 : 0;
+      halos[i] = i < count && magnitude < 2 ? 0.06 : 0;
       const warm = rand();
       colors.set([peak * (0.9 + 0.1 * warm), peak * 0.95, peak * (1.05 - 0.15 * warm)], i * 3);
     }
@@ -95,7 +98,7 @@ export function Stars({ seed, utcMs, count = 1600 }: { seed: number; utcMs: numb
     g.setAttribute('aSigma', new THREE.BufferAttribute(sigmas, 1));
     g.setAttribute('aHalo', new THREE.BufferAttribute(halos, 1));
     return g;
-  }, [seed, count]);
+  }, [seed, count, faint]);
   const material = useMemo(
     () =>
       displayReferred(
