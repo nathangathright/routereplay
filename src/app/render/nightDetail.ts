@@ -46,7 +46,7 @@ function tileArray(size: number, layers: number): THREE.DataArrayTexture {
 
 let empty: NightDetailTextures | null = null;
 
-/** No detail anywhere: for the homepage, and until a journey's first tiles arrive. */
+/** No detail anywhere: until the first tiles arrive. */
 export function noNightDetail(): NightDetailTextures {
   empty ??= { tiles: tileArray(1, 1), index: indexTexture(new Uint8Array(2), 1, 1), layout: new THREE.Vector2(1, 0) };
   return empty;
@@ -117,9 +117,12 @@ export class NightDetail implements NightDetailTextures {
       const response = await fetch(url, { signal });
       if (!response.ok) throw new Error(`Failed to load ${url}`);
       const bitmap = await createImageBitmap(await response.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
-      signal.throwIfAborted();
-      context.drawImage(bitmap, 0, 0);
-      bitmap.close();
+      try {
+        signal.throwIfAborted();
+        context.drawImage(bitmap, 0, 0);
+      } finally {
+        bitmap.close();
+      }
       const rgba = context.getImageData(0, 0, this.size, this.size).data;
       // Rows run north to south in the file and south to north on the GPU, as the globe's texture coordinates do.
       const data = this.tiles.image.data as Uint8Array;

@@ -94,6 +94,14 @@ Viewer context already tells the agent *where*. The creator tells their agent *w
 - **Cost:** one Worker request and well under a millisecond of CPU per homepage view ([budgets](budgets.md#request-budget-cloudflare-free-tier)).
 - **Share cards keep the default view.** `scripts/browser/share-cards.mjs` removes the tag before the app reads it, so the cards show North America wherever they're captured.
 
+### Opening at dawn
+
+*December 20, 2026.* The homepage opens near the next sunrise in the visitor’s region. For polar locations the opening latitude stops at 56° so even winter has a sunrise. Over open ocean the view can move toward a nearby cell with land. Dragging still reaches the full original latitude range. The weather run is pinned to the actual visit time so the opening uses an available forecast. The preview uses 82% cloud presence to keep the geography readable.
+
+The shared preview clock advances 245 simulated seconds per second at twilight and up to 630 in full daylight or darkness. The sky, weather and aircraft all follow it. Flights are illustrative great circles between airports from the bundled table. The homepage has its own contrails, glints, galactic band and airglow settings. Journey timing, routes and camera framing are unchanged.
+
+Once the view settles, the regional detail budget covers eight monthly imagery and terrain cells and fourteen night cells on standard, or three and five on low, with up to two ridge refinements. A shift of more than seven degrees replaces the region. Tile URLs identify the approximate part of Earth being viewed. The global maps remain available while downloads are pending or if they fail.
+
 ## Real clouds from NOAA's GFS model
 
 *Decided November 12, 2026.* Journeys and the homepage draw real clouds: NOAA's GFS model analysis for past times and its forecast for upcoming ones, at the journey's own times.

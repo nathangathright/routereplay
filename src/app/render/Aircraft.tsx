@@ -60,9 +60,9 @@ interface Plane {
 
 const PROP_OPACITY = 0.28;
 
-function buildPlane(type: AircraftType, shadowMapSize: number): Plane {
+function buildPlane(type: AircraftType, shadowMapSize: number, preview: boolean): Plane {
   const model = airframeModel(type);
-  const lighting = new CraftLighting(true, shadowMapSize);
+  const lighting = new CraftLighting(true, shadowMapSize, preview);
   const materials = [
     lighting.paint({ color: '#f3f5f8', roughness: 0.45, metalness: 0.15 }),
     lighting.paint({ color: '#9aa4b2', roughness: 0.5, metalness: 0.3 }),
@@ -126,6 +126,7 @@ export function Aircraft({
   size,
   light,
   clock = 0,
+  preview = false,
   opacity = 1,
   deck = null,
 }: {
@@ -136,11 +137,12 @@ export function Aircraft({
   size: number;
   light: CraftLight;
   clock?: number;
+  preview?: boolean;
   opacity?: number;
   deck?: DeckLook | null;
 }) {
   const { craftShadowSize } = useSceneSettings();
-  const plane = useMemo(() => buildPlane(type, craftShadowSize), [type, craftShadowSize]);
+  const plane = useMemo(() => buildPlane(type, craftShadowSize, preview), [type, craftShadowSize, preview]);
   const linear = useLinearScene();
   const veil = useMemo(() => {
     const material = veilMaterial(linear, false);
@@ -169,7 +171,7 @@ export function Aircraft({
   const shown = 1 - (deck ? light.veil : 0);
   prop.opacity = PROP_OPACITY * opacity * shown;
   const uniforms = lamps.uniforms;
-  uniforms.uNight!.value = light.lamps * opacity * shown;
+  uniforms.uNight!.value = (preview ? 0.08 + 1.14 * light.lamps : light.lamps) * opacity * shown;
   uniforms.uTime!.value = clock;
   uniforms.uPixelRatio!.value = pixelRatio;
   const matrix = model.matrix;

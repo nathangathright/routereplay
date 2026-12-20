@@ -1,12 +1,16 @@
 import { Canvas, invalidate, useFrame, useThree } from '@react-three/fiber';
 import { type MutableRefObject, type PointerEvent, type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { EARTH_RADIUS_KM, GreatCircle } from '../../shared/geo/greatCircle';
+import { EARTH_RADIUS_KM, type GreatCircle } from '../../shared/geo/greatCircle';
 import { moonPosition, sunDirection } from '../../shared/geo/solar';
 import { adaptExposure, meterGlobe, targetExposure } from '../../shared/timeline/exposure';
 import { cloudFieldAt, pinnedCloudRun } from '../../shared/weather/gfs';
-import { type Vec3, add, cross, dot, normalize, scale } from '../../shared/geo/vec';
-import { AIRCRAFT_DESIGNATORS, type AircraftType } from '../../shared/scene/aircraft';
+import { type Vec3, dot, smoothstep } from '../../shared/geo/vec';
+import type { AircraftType } from '../../shared/scene/aircraft';
+import { coast, corridors, groundAt, nearbyTiles, openingTime, openingView, previewRate, surfaceTurn } from './homeGlobe';
+import { DayDetail } from './dayDetail';
+import { NightDetail } from './nightDetail';
+import { HomeTrail } from './HomeTrail';
 import { Aircraft } from './Aircraft';
 import { type EarthTextures, type Quality, currentSurfaceMonth, loadEarthTextures } from './assets';
 import { CIRRUS_RADIUS, CLOUD_RADIUS, type CloudSet, Clouds, type DeckLook, type WeatherStep, cloudFrameAt, loadWeatherStep, releaseWeatherStep } from './Clouds';
@@ -26,24 +30,17 @@ const CAMERA_FOV = 32;
 /** Where the camera starts when the visitor's location is unknown: over the middle of the contiguous United States. */
 const DEFAULT_VIEW = { lat: 39.5 * DEG, lon: -98.35 * DEG };
 const LAT_RANGE = [-70 * DEG, 80 * DEG] as const;
-/** Simulated seconds per real second: a full day and night pass in 96 s. */
-const TIME_SCALE = 900;
-/** Planes in the air near the view at once; replacements take a moment, so 2–3 are visible. */
-const FLIGHTS = 3;
+const TYPES: AircraftType[] = ['B789', 'A359', 'B77W'];
 const CRUISE_KMH = 850;
-/** Great-circle arc a plane covers per real second, in radians. */
-const FLIGHT_RATE = (CRUISE_KMH / EARTH_RADIUS_KM / 3600) * TIME_SCALE;
 /**
  * Display altitude of the planes here (Earth radii): always at cruise, above the cloud deck's top (0.004), so they
  * are never veiled by it (cloudCrossing.ts) and always shade its tops. The same rule as journeys, applied below.
  */
 const FLIGHT_ALTITUDE = 0.006;
-/** Each plane flies a great circle this far either side of a point in view (radians). */
-const FLIGHT_REACH = 0.9;
 /** New planes start at least this far (about 12°) from planes already in the air. */
 const MIN_SPACING_COS = Math.cos(12 * DEG);
 const HOUR = 3_600_000;
-/** Weather steps every 6 simulated hours (one download per 24 s on screen), carried by the wind in between. */
+/** Weather steps every 6 simulated hours, carried by the wind in between. */
 const CLOUD_STEP_HOURS = 6;
 /** Centred (beside the chat), the whole globe fills this share of the frame's shorter side. */
 const CENTRED_FILL = 0.8;
@@ -102,17 +99,17 @@ interface View {
   vLat: number;
   vLon: number;
   dragging: boolean;
+  projection?: { distance: number; lift: number; latitude: number };
 }
 
 interface Flight {
   id: number;
-  /** Any type in the library, so the homepage shows them off. */
+  route: number;
   type: AircraftType;
   circle: GreatCircle;
   /** Progress along the circle, 0 to 1. */
   f: number;
-  /** Whether it has been on screen yet: once it leaves, it's retired. */
-  seen: boolean;
+  opening: boolean;
   born: number;
 }
 
@@ -126,11 +123,11 @@ const toThree = (v: Vec3) => new THREE.Vector3(v[0], v[1], v[2]);
 function startView(): { lat: number; lon: number } {
   const tag = document.querySelector<HTMLMetaElement>('meta[name="visitor-location"]');
   const m = /^(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)$/.exec(tag?.content ?? '');
-  return m ? { lat: clampLat(Number(m[1]) * DEG), lon: Number(m[2]) * DEG } : DEFAULT_VIEW;
+  return m ? openingView(Number(m[1]) * DEG, Number(m[2]) * DEG) : DEFAULT_VIEW;
 }
 
 /**
- * An endless, live Earth: the real Sun, Moon, sunlight, and turning sky for an accelerated clock that starts now,
+ * An endless, live Earth: the real Sun, Moon, sunlight, and turning sky for a shared clock that opens near local dawn,
  * seen from a camera that stays over one place (the globe never drifts on its own), with a few
  * unlabelled planes crossing the view.
  */
@@ -160,9 +157,33 @@ function LiveEarth({
   // Stars and the Sun ride with the camera so they sit at infinity.
   const sky = useRef<THREE.Group>(null);
   const sunVisible = useRef(1);
-  const [startUtc] = useState(() => Date.now());
+  const [now] = useState(Date.now);
+  const [startUtc] = useState(() => openingTime(now, groundAt(view.current.lat, view.current.lon)));
+  const [region, setRegion] = useState(() => ({ lat: view.current.lat, lon: view.current.lon }));
+  const [atlas, setAtlas] = useState<{ day: DayDetail; night: NightDetail }>();
+  const standard = textures.quality === 'standard';
+  useEffect(() => {
+    if (typeof OffscreenCanvas === 'undefined' || typeof createImageBitmap === 'undefined') return;
+    const abort = new AbortController();
+    let tiles: typeof atlas;
+    const timer = setTimeout(() => {
+      const plan = nearbyTiles(region.lat, region.lon, standard);
+      tiles = { day: new DayDetail(plan.day, textures.month, [], 2), night: new NightDetail(plan.night, textures.quality) };
+      setAtlas(tiles);
+      const refresh = () => { if (!abort.signal.aborted) invalidate(); };
+      // Individual detail failures must leave the global maps usable.
+      void Promise.allSettled([tiles.day.load(abort.signal, refresh), tiles.night.load(abort.signal, refresh)]);
+    }, standard ? 180 : 700);
+    return () => {
+      clearTimeout(timer);
+      abort.abort();
+      tiles?.day.dispose();
+      tiles?.night.dispose();
+      setAtlas(undefined);
+    };
+  }, [region, standard, textures.month, textures.quality]);
   // Real clouds: today's weather-model run, loaded a step ahead of the clock.
-  const cloudRun = useMemo(() => pinnedCloudRun(startUtc), [startUtc]);
+  const cloudRun = useMemo(() => pinnedCloudRun(now), [now]);
   const cloudSteps = useRef(new Map<number, WeatherStep>());
   const cloudRequested = useRef(new Set<number>());
   const cloudFade = useRef(0);
@@ -179,7 +200,6 @@ function LiveEarth({
   const distance = mix(CAMERA_DISTANCE, centredDistance(aspect), f);
   const drop = mix(heroDrop, 0, f);
   const reach = Math.hypot(distance, drop) - 1;
-  const tools = useMemo(() => ({ ray: new THREE.Raycaster(), sphere: new THREE.Sphere(), ndc: new THREE.Vector2() }), []);
 
   // Frame the view for the part of the canvas inside the window, and draw the rest of the canvas as more of it.
   useLayoutEffect(() => {
@@ -194,8 +214,6 @@ function LiveEarth({
     }
     invalidate();
   }, [camera, size.width, size.height, frame]);
-  // From a height in the frame (-1 at its bottom, 1 at its top) to one in the canvas, which may carry on below it.
-  const canvasY = (y: number) => 1 - ((1 - y) * frame) / Math.max(1, size.height);
 
   useFrame((_, delta) => {
     const g = globe.current;
@@ -210,22 +228,29 @@ function LiveEarth({
     const dist = mix(CAMERA_DISTANCE, centredDistance(aspect), k);
     const lift = mix(heroDrop, 0, k);
     const centreLatitude = mix(heroLatitude, 0, k);
+    v.projection = { distance: dist, lift, latitude: centreLatitude };
     if (camera.position.z !== dist) {
       camera.position.set(0, 0, dist);
       camera.updateMatrixWorld();
     }
     if (!v.dragging && (v.vLat || v.vLon)) {
       // A flick keeps turning the globe briefly, then the camera settles over the new place.
-      v.lon += v.vLon * dt;
-      v.lat = clampLat(v.lat + v.vLat * dt);
-      const decay = Math.exp(-4 * dt);
-      v.vLon *= decay;
-      v.vLat *= decay;
+      const x = coast(v.vLon, dt);
+      const y = coast(v.vLat, dt);
+      v.lon += x.delta;
+      v.lat = clampLat(v.lat + y.delta);
+      v.vLon = x.speed;
+      v.vLat = y.speed;
       if (Math.abs(v.vLon) + Math.abs(v.vLat) < 0.002) v.vLon = v.vLat = 0;
       else if (!animate) invalidate();
     }
-    if (animate) clock.current += dt;
-    const nowUtc = startUtc + clock.current * 1000 * TIME_SCALE;
+    const focus = groundAt(v.lat, v.lon);
+    if (!v.dragging && !v.vLon && !v.vLat && dot(focus, groundAt(region.lat, region.lon)) < Math.cos(7 * DEG)) {
+      setRegion({ lat: v.lat, lon: v.lon });
+    }
+    const elapsed = animate ? dt * previewRate(dot(focus, sun)) : 0;
+    clock.current += elapsed;
+    const nowUtc = startUtc + clock.current * 1000;
     const step = CLOUD_STEP_HOURS * HOUR;
     // The two steps around now, and the next once we're halfway to it.
     const current = Math.floor(nowUtc / step) * step;
@@ -258,7 +283,7 @@ function LiveEarth({
     g.updateMatrixWorld(true);
     const cameraLocal = g.worldToLocal(camera.position.clone());
     sky.current?.position.copy(cameraLocal);
-    const sunNow = sunDirection(startUtc + clock.current * 1000 * TIME_SCALE);
+    const sunNow = sunDirection(startUtc + clock.current * 1000);
     sunVisible.current = sunVisibleFraction([cameraLocal.x, cameraLocal.y, cameraLocal.z], sunNow);
     const inverse = g.quaternion.clone().invert();
     const forward = camera.getWorldDirection(new THREE.Vector3()).applyQuaternion(inverse);
@@ -275,77 +300,47 @@ function LiveEarth({
       return Math.abs(ndc.x) < 1 && Math.abs(ndc.y) < 1;
     };
 
-    /** A great circle through a random visible point, entering from off screen (or already in view). */
-    const spawn = (inView: boolean): Flight | null => {
-      tools.sphere.set(g.getWorldPosition(new THREE.Vector3()), 1);
-      const horizonNdc = 1 - 2 * horizon;
-      // With the hero, aim through the lower three-quarters of the visible Earth, away from the horizon; centred,
-      // through the middle of the disc, away from its edge.
-      const top = horizonNdc - 0.25 * (horizonNdc + 1);
-      const disc = (0.6 * Math.tan(Math.asin(1 / dist))) / Math.tan((CAMERA_FOV * Math.PI) / 360);
-      for (let attempt = 0; attempt < 12; attempt++) {
-        if (k > 0.5) tools.ndc.set(((Math.random() * 2 - 1) * disc) / aspect, canvasY((Math.random() * 2 - 1) * disc));
-        else tools.ndc.set(Math.random() * 1.5 - 0.75, canvasY(-0.9 + Math.random() * Math.max(0.1, top + 0.9)));
-        tools.ray.setFromCamera(tools.ndc, camera);
-        const hit = tools.ray.ray.intersectSphere(tools.sphere, new THREE.Vector3());
-        if (!hit) continue;
-        const l = g.worldToLocal(hit);
-        const through = normalize([l.x, l.y, l.z]);
-        // Keep planes apart so they read as separate flights.
-        if (flights.current.some((fl) => fl.f <= 1 && dot(fl.circle.at(fl.f), through) > MIN_SPACING_COS)) continue;
-        const east = normalize(cross([0, 1, 0], through), [0, 0, 1]);
-        const north = cross(through, east);
-        // Roughly east or west, so planes cross the screen side to side rather than over the horizon.
-        const bearing = (Math.random() < 0.5 ? 0 : Math.PI) + (Math.random() - 0.5) * 70 * DEG;
-        const dir = add(scale(east, Math.cos(bearing)), scale(north, Math.sin(bearing)));
-        const from = add(scale(through, Math.cos(FLIGHT_REACH)), scale(dir, -Math.sin(FLIGHT_REACH)));
-        const to = add(scale(through, Math.cos(FLIGHT_REACH)), scale(dir, Math.sin(FLIGHT_REACH)));
-        const circle = new GreatCircle(from, to);
-        let f = 0.5 + (Math.random() - 0.5) * 0.3;
-        if (!inView) {
-          // Start just outside the frame so the plane flies in rather than appearing.
-          f = 0;
-          for (let s = 0.5; s >= 0; s -= 0.01) {
-            if (!onScreen(circle.at(s))) {
-              f = s;
-              break;
-            }
-          }
-        }
-        const type = AIRCRAFT_DESIGNATORS[Math.floor(Math.random() * AIRCRAFT_DESIGNATORS.length)]!;
-        return { id: nextId.current++, type, circle, f, seen: false, born: clock.current };
-      }
-      return null;
-    };
-
-    // Planes: fly, retire once they have left the view, and replace them from just off screen.
-    for (const fl of flights.current) {
-      if (animate) fl.f += (FLIGHT_RATE * dt) / fl.circle.angle;
-      const visible = fl.f < 1 && onScreen(fl.circle.at(fl.f));
-      if (visible) fl.seen = true;
-      if (fl.f >= 1 || (fl.seen && !visible) || (!fl.seen && clock.current - fl.born > 8)) fl.f = Infinity;
-    }
-    flights.current = flights.current.filter((fl) => fl.f !== Infinity);
-    // The first planes start in view; later ones fly in. Without motion, planes are placed in view.
+    // Stage one flight in the first light. Later arrivals favour different
+    // corridors and fade in and out, including when both airports are visible.
     const opening = nextSpawn.current < 0;
-    // Without motion the clock stands still, so replacements can't wait on it: fill the view at once.
-    while (flights.current.length < FLIGHTS && (clock.current >= nextSpawn.current || !animate)) {
-      const fl = spawn(opening || !animate);
-      if (!fl) break;
-      flights.current.push(fl);
-      if (!opening) nextSpawn.current = clock.current + 1 + Math.random() * 3;
+    for (const fl of flights.current) fl.f += elapsed * CRUISE_KMH / (3600 * EARTH_RADIUS_KM * fl.circle.angle);
+    flights.current = flights.current.filter(fl => fl.f < 1 && onScreen(fl.circle.at(fl.f)));
+    const capacity = Math.abs(dot(focus, sunNow)) < 0.13 ? 1 : 2;
+    if (flights.current.length < capacity && (clock.current >= nextSpawn.current || !animate)) {
+      let best = -Infinity;
+      let choice: Flight | undefined;
+      const id = nextId.current;
+      for (const [route, candidate] of corridors.entries()) {
+        if (flights.current.some(fl => fl.route === route)) continue;
+        for (const [index, point] of candidate.samples.entries()) {
+          const near = dot(focus, point);
+          if (near < 0.65 || !onScreen(point)) continue;
+          if (flights.current.some(fl => dot(fl.circle.at(fl.f), point) > MIN_SPACING_COS)) continue;
+          const score = near - 0.14 * Math.abs(dot(point, sunNow) - 0.05) + (opening ? 0 : 0.13 * Math.cos(route * 7 + id * 13));
+          if (score <= best) continue;
+          best = score;
+          choice = { route, circle: candidate.circle, f: (index + 2) / 20, id, type: TYPES[route % TYPES.length]!, opening: opening || !animate, born: clock.current };
+        }
+      }
+      if (choice) {
+        nextId.current++;
+        flights.current.push(choice);
+      }
+      nextSpawn.current = clock.current + (choice ? 1250 : 360);
     }
-    if (opening) nextSpawn.current = 0;
     setFrame((n) => n + 1);
   });
 
-  const utc = startUtc + clock.current * 1000 * TIME_SCALE;
+  const utc = startUtc + clock.current * 1000;
   const lights = skyLights(utc);
   const sun = lights.sun;
   const cloudSet: CloudSet = { stepHours: CLOUD_STEP_HOURS, steps: cloudSteps.current, originMs: startUtc };
   const cloudFrame = cloudFrameAt(cloudSet, utc);
-  const clouds = cloudFrame && { ...cloudFrame, presence: cloudFrame.presence * cloudFade.current };
-  const planeSize = 0.024 * reach;
+  // Leave some surface visible beneath the forecast even on an overcast opening.
+  const clouds = cloudFrame && { ...cloudFrame, presence: cloudFrame.presence * cloudFade.current * 0.82 };
+  const planeSize = 0.027 * reach;
+  const opacity = flights.current.map(fl => (fl.opening ? 1 : smoothstep(0, 410, clock.current - fl.born))
+    * smoothstep(0, 0.085, (1 - fl.f) * fl.circle.angle));
   // The camera in the Earth's frame: the planes' night light is set in the frame's terms (craftLight.ts).
   const turned = globe.current?.quaternion.clone().invert() ?? new THREE.Quaternion();
   const screenUp = new THREE.Vector3(0, 1, 0).applyQuaternion(turned);
@@ -369,7 +364,7 @@ function LiveEarth({
     altitude: FLIGHT_ALTITUDE,
     size: planeSize,
     aloft: 1,
-    weight: 1,
+    weight: opacity[i]!,
     submersion: planeLights[i]!.submersion,
     overhead: planeLights[i]!.overhead,
   }));
@@ -384,19 +379,24 @@ function LiveEarth({
           <Sun direction={sun} visible={sunVisible.current} />
         </group>
         <Moon position={moonPosition(utc)} sun={sun} />
-        <Earth textures={textures} lights={lights} segments={128} clouds={clouds} shadows={shadows} />
-        {clouds && <Clouds frame={clouds} lights={lights} segments={128} shadows={shadows} />}
-        <Atmosphere heightMap={textures.height} sun={sun} segments={96} shadows={shadows} />
+        <Earth surface={atlas?.day} detail={atlas?.night} preview textures={textures} lights={lights} segments={standard ? 224 : 144} clouds={clouds} shadows={shadows} />
+        {clouds && <Clouds frame={clouds} lights={lights} segments={standard ? 192 : 128} shadows={shadows} />}
+        <Atmosphere preview surface={atlas?.day} heightMap={textures.height} sun={sun} segments={standard ? 160 : 96} shadows={shadows} />
+        {flights.current.map((fl, i) => (
+          <HomeTrail key={fl.id} circle={fl.circle} progress={fl.f} sun={sun} opacity={opacity[i]!} size={planeSize} altitude={FLIGHT_ALTITUDE} />
+        ))}
         {flights.current.map((fl, i) => (
           <Aircraft
             key={fl.id}
+            opacity={opacity[i]}
+            preview
             type={fl.type}
             ground={fl.circle.at(fl.f)}
             heading={fl.circle.tangent(fl.f)}
             altitude={FLIGHT_ALTITUDE}
             size={planeSize}
             light={planeLights[i]!}
-            clock={performance.now() / 1000}
+            clock={animate ? performance.now() / 1000 + fl.id * 0.41 : 0}
             deck={deck}
           />
         ))}
@@ -492,23 +492,40 @@ export function IdleEarth({
   const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
     const d = drag.current;
     if (!d || d.id !== e.pointerId) return;
-    // About one globe radius of drag per radian, so the surface stays roughly under the pointer.
-    const perPx = 2 / Math.max(1, frameHeight(e.currentTarget.clientHeight));
-    const dLon = -(e.clientX - d.x) * perPx;
-    const dLat = (e.clientY - d.y) * perPx;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const height = Math.max(1, frameHeight(rect.height));
     const v = view.current;
+    const projection = v.projection;
+    const hit = (x: number, y: number): Vec3 | null => {
+      if (!projection) return null;
+      const px = 2 * Math.tan(CAMERA_FOV * DEG / 2) / height;
+      const dir = new THREE.Vector3((x - rect.left - rect.width / 2) * px, (rect.top + height / 2 - y) * px, -1).normalize();
+      const origin = new THREE.Vector3(0, projection.lift, projection.distance);
+      const point = new THREE.Ray(origin, dir).intersectSphere(new THREE.Sphere(new THREE.Vector3(), 1), new THREE.Vector3());
+      return point && [point.x, point.y, point.z];
+    };
+    const from = hit(d.x, d.y);
+    const to = hit(e.clientX, e.clientY);
+    const turn = from && to && projection && surfaceTurn(from, to, v.lat - projection.latitude);
+    const dx = (d.x - e.clientX) * 2 / height;
+    const dy = (e.clientY - d.y) * 2 / height;
+    const reliable = turn && Math.hypot(turn.lat, turn.lon) <= 3 * Math.hypot(dx, dy);
+    const dLon = reliable ? turn.lon : dx;
+    const dLat = reliable ? turn.lat : dy;
     v.lon += dLon;
     v.lat = clampLat(v.lat + dLat);
     const seconds = Math.max(0.008, (e.timeStamp - d.time) / 1000);
-    v.vLon = v.vLon * 0.5 + (dLon / seconds) * 0.5;
-    v.vLat = v.vLat * 0.5 + (dLat / seconds) * 0.5;
+    const blend = 1 - Math.exp(-seconds * 25);
+    const gain = Math.min(1 / seconds, 3.5 / Math.max(1e-6, Math.hypot(dLon, dLat)));
+    v.vLon = mix(v.vLon, dLon * gain, blend);
+    v.vLat = mix(v.vLat, dLat * gain, blend);
     drag.current = { x: e.clientX, y: e.clientY, time: e.timeStamp, id: d.id };
     invalidate();
   };
   const onPointerEnd = (e: PointerEvent<HTMLDivElement>) => {
     if (drag.current?.id !== e.pointerId) return;
     // A pause before letting go means no flick.
-    if (e.timeStamp - drag.current.time > 80) view.current.vLat = view.current.vLon = 0;
+    if (reduceMotion || e.type === 'pointercancel' || e.timeStamp - drag.current.time > 80) view.current.vLat = view.current.vLon = 0;
     drag.current = null;
     view.current.dragging = false;
     invalidate();

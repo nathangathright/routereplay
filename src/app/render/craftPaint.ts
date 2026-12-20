@@ -142,7 +142,13 @@ void main() {
   float a = roughness * roughness;
   float a2 = a * a;
 
-  vec3 color = directional(N, V, uSunDir, uSun * craftShadow(uSunShadowMap, vSunShadow, uSunShadow), albedo, F0, a2);
+  vec3 direct = uSun * craftShadow(uSunShadowMap, vSunShadow, uSunShadow);
+  vec3 color = directional(N, V, uSunDir, direct, albedo, F0, a2);
+  #ifdef PREVIEW_GLINT
+    // A broader clear-coat reflection survives at the preview's tiny wing size.
+    float alignment = max(0.0, dot(reflect(-uSunDir, N), V));
+    color += direct * 0.85 * pow(alignment, 44.0) * max(dot(N, uSunDir), 0.0);
+  #endif
   color += directional(N, V, uKeyDir, uKey * craftShadow(uKeyShadowMap, vKeyShadow, uKeyShadow), albedo, F0, a2);
   color += directional(N, V, uMoonDir, uMoon, albedo, F0, a2);
   color += directional(N, V, uFillDir, uFill, albedo, F0, a2);
@@ -236,6 +242,7 @@ export class CraftLighting {
   constructor(
     private readonly shadows: boolean,
     private readonly shadowMapSize: number = SHADOW_MAP_SIZE,
+    private readonly preview = false,
   ) {}
 
   /**
@@ -262,6 +269,7 @@ export class CraftLighting {
         roughness: { value: options.roughness },
         metalness: { value: options.metalness },
       },
+      defines: this.preview ? { PREVIEW_GLINT: 1 } : {},
       vertexShader: paintVertex,
       fragmentShader: paintFragment,
       vertexColors: options.vertexColors ?? false,

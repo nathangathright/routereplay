@@ -69,7 +69,13 @@ export function Stars({ seed, utcMs, count = 1600, faint = 0 }: { seed: number; 
   const pixelRatio = useThree((state) => state.gl.getPixelRatio());
   const geometry = useMemo(() => {
     const rand = mulberry32(seed ^ 0x5eed);
-    const total = count + faint;
+    // The band shares the stars' sidereal rotation. Build an orthonormal
+    // basis around the J2000 Galactic pole (RA 192.86°, Dec +27.13°).
+    const pole = new THREE.Vector3(-0.86767, 0.45598, 0.19808).normalize();
+    const axis = new THREE.Vector3().crossVectors(pole, new THREE.Vector3(0, 1, 0)).normalize();
+    const across = new THREE.Vector3().crossVectors(pole, axis);
+    const direction = new THREE.Vector3();
+    const total = count + faint * 3;
     const positions = new Float32Array(total * 3);
     const colors = new Float32Array(total * 3);
     const sigmas = new Float32Array(total);
@@ -90,6 +96,26 @@ export function Stars({ seed, utcMs, count = 1600, faint = 0 }: { seed: number; 
       sigmas[i] = 0.42 + 0.3 * Math.min(1.6, Math.max(0, (5 - magnitude) / 5));
       halos[i] = i < count && magnitude < 2 ? 0.06 : 0;
       const warm = rand();
+      if (faint && i < count) {
+        halos[i] = magnitude < 2.6 ? 0.075 : 0;
+      }
+      if (i >= count + faint) {
+        const a = 2 * Math.PI * rand();
+        const b = (rand() + rand() + rand() - 1.5) * 0.19;
+        direction.copy(axis).multiplyScalar(Math.cos(a)).addScaledVector(across, Math.sin(a))
+          .addScaledVector(pole, b).normalize().multiplyScalar(80).toArray(positions, i * 3);
+        const dust = 0.24 + 0.76 * Math.min(1, Math.abs(b + 0.018 * Math.sin(6 * a)) * 44);
+        const w = (0.011 + 0.064 * rand() ** 5) * dust * (0.76 + 0.24 * Math.cos(11 * a + 9 * b));
+        colors.set([w * (0.68 + warm * 0.44), w * 0.84, w * (1.2 - warm * 0.38)], i * 3);
+        sigmas[i] = 0.4 + 0.36 * rand();
+        // Overlapping faint halos soften the band between individual stars.
+        halos[i] = 0.048;
+        continue;
+      }
+      if (faint) {
+        colors.set([peak * (0.74 + 0.42 * warm), peak * 0.93, peak * (1.16 - 0.45 * warm)], i * 3);
+        continue;
+      }
       colors.set([peak * (0.9 + 0.1 * warm), peak * 0.95, peak * (1.05 - 0.15 * warm)], i * 3);
     }
     const g = new THREE.BufferGeometry();

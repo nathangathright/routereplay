@@ -13,6 +13,10 @@ import { useSceneSettings } from './sceneSettings';
 
 export { ATMOSPHERE_TOP };
 
+// At the homepage opening the foreground is about three Earth radii away.
+// Keep that region in the journey renderer's full-detail range.
+const HOME_DETAIL_SCALE = 0.105;
+
 const earthVertex = /* glsl */ `
 varying vec2 vUv;
 varying vec3 vNormalL;
@@ -35,6 +39,10 @@ ${DAY_DETAIL_GLSL}
 // The global map stays resident. Near the route, monthly RGB tiles share
 // their alpha channel with independent 1 arc minute ETOPO elevations.
 uniform sampler2D heightMap;
+// The homepage uses a much narrower lens than the journey camera. Match
+// the detail range to its foreground, with mip selection still per pixel.
+uniform float detailScale;
+uniform float airglow;
 float terrainKm(vec2 uv, float lod, float fineLod, float amount) {
   float base = max(textureLod(heightMap, uv, lod).r * 255.0 - 64.0, 0.0) * 0.04;
   if (amount <= 0.0) return base;
@@ -362,7 +370,7 @@ void main() {
   vec3 s = normalize(sunDir);
   float mu = dot(g, s);
   float viewDepth = clamp(dot(g, V), 0.0, 1.0);
-  float spread = length(vEyeL) / max(viewDepth, 1e-3);
+  float spread = detailScale * length(vEyeL) / max(viewDepth, 1e-3);
   vec3 albedo = daySurface(vUv, texture2D(dayMap, vUv).rgb, spread, mu);
   float water = texture2D(waterMap, vUv).r;
   vec2 ocean = texture2D(oceanMap, vUv).rg;
@@ -538,7 +546,7 @@ bool airPath(vec3 ro, vec3 rd, out vec3 path, out float tGround) {
       vec2 uv = vec2(atan(-hit.z, hit.x), 2.0 * asin(clamp(hit.y, -1.0, 1.0))) / (2.0 * PI) + 0.5;
       float lod = log2(max(1.0, footprint * float(textureSize(heightMap, 0).x) / (2.0 * PI)));
       float amount, fineLod;
-      terrainFilter(uv, footprint * 6371.0, tGround / facing, mu, amount, fineLod);
+      terrainFilter(uv, footprint * 6371.0, detailScale * tGround / facing, mu, amount, fineLod);
       float km = terrainKm(uv, lod, fineLod, amount);
       float rise = opticalRise(km, mu, facing);
       if (rise > 0.0) tGround = max(t0, sphere(ro, rd, 1.0 + rise).x);
@@ -630,7 +638,7 @@ void main() {
     vec2 inner = sphere(ro, rd, 1.012);
     float span = max(0.0, min(t1, outer.y) - max(t0, outer.x))
                - max(0.0, min(t1, inner.y) - max(t0, inner.x));
-    light += vec3(0.009, 0.032, 0.035) * max(span, 0.0) * dark * exp(-tau * 0.5);
+    light += vec3(0.009, 0.032, 0.035) * airglow * max(span, 0.0) * dark * exp(-tau * 0.5);
   }
   // The air over an aircraft's shadow is shaded with it (a stylized shadow volume), so the shadow shows through
   // the haze instead of being washed out by it.
@@ -695,6 +703,7 @@ export function Earth({
   segments,
   clouds = null,
   detail = null,
+  preview = false,
   surface = emptyDay,
   shadows = [],
 }: {
@@ -703,6 +712,7 @@ export function Earth({
   segments: number;
   clouds?: CloudFrame | null;
   surface?: DayDetail;
+  preview?: boolean;
   detail?: NightDetailTextures | null;
   shadows?: readonly ShadowCaster[];
 }) {
@@ -712,6 +722,7 @@ export function Earth({
       new THREE.ShaderMaterial({
         defines: sceneDefines(linear),
         uniforms: {
+          detailScale: { value: 1 },
           dayTiles: { value: emptyDay.tiles },
           fineTiles: { value: emptyDay.fineTiles },
           dayIndex: { value: emptyDay.index },
@@ -732,6 +743,7 @@ export function Earth({
   );
   setLightUniforms(material.uniforms, lights);
   setCloudUniforms(material.uniforms, clouds);
+  material.uniforms.detailScale!.value = preview ? HOME_DETAIL_SCALE : 1;
   material.uniforms.dayTiles!.value = surface.tiles;
   material.uniforms.fineTiles!.value = surface.fineTiles;
   material.uniforms.dayIndex!.value = surface.index;
@@ -754,10 +766,11 @@ export function Earth({
  * transmittance, since blending can't multiply by one colour and add another in one pass.
  */
 export function Atmosphere({
-  heightMap, surface = emptyDay, sun, segments, shadows = [],
+  heightMap, surface = emptyDay, sun, segments, shadows = [], preview = false,
 }: {
   heightMap: THREE.Texture;
   surface?: DayDetail;
+  preview?: boolean;
   sun: Vec3;
   segments: number;
   shadows?: readonly ShadowCaster[];
@@ -770,6 +783,8 @@ export function Atmosphere({
   useEffect(() => () => geometry.dispose(), [geometry]);
   // Both air materials share these uniform objects.
   const light = draws[draws.length - 1]!.material;
+  light.uniforms.detailScale!.value = preview ? HOME_DETAIL_SCALE : 1;
+  light.uniforms.airglow!.value = preview ? 1.85 : 1;
   light.uniforms.dayTiles!.value = surface.tiles;
   light.uniforms.fineTiles!.value = surface.fineTiles;
   light.uniforms.dayIndex!.value = surface.index;
@@ -801,6 +816,8 @@ function atmosphereDraws(linear: boolean, steps: number, heightMap: THREE.Textur
   const air = {
     sunDir: { value: new THREE.Vector3() },
     heightMap: { value: heightMap },
+    detailScale: { value: 1 },
+    airglow: { value: 1 },
     dayTiles: { value: emptyDay.tiles },
     fineTiles: { value: emptyDay.fineTiles },
     dayIndex: { value: emptyDay.index },
