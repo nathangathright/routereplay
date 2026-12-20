@@ -196,14 +196,23 @@ float nightLevel(vec2 uv, float global, float spread) {
   float amount = smoothstep(0.5, 1.0, texture2D(nightIndex, uv).g) * (1.0 - smoothstep(detailFade.x, detailFade.y, spread));
   if (amount <= 0.0) return global;
   ivec2 texel = min(ivec2(uv * CELLS * ${INDEX_SUBDIVISION.toFixed(1)}), ivec2(CELLS * ${INDEX_SUBDIVISION.toFixed(1)}) - 1);
-  float layer = floor(texelFetch(nightIndex, texel, 0).r * 255.0 + 0.5);
+  // Three covered neighbours can raise the filtered coverage above 0.5
+  // at an empty corner. Never interpret its default layer 0 as a real tile.
+  vec2 entry = texelFetch(nightIndex, texel, 0).rg;
+  if (entry.g < 0.5) return global;
+  float layer = floor(entry.r * 255.0 + 0.5);
   float detail = 0.0;
   if (layer < ${DARK.toFixed(1)}) {
     vec2 local = (nightLayout.y + fract(cells) * nightLayout.x) / size;
     // Raise the mip level from the one the GPU would pick toward the global map's.
     float lod = 0.5 * log2(max(dot(dx, dx), dot(dy, dy)) * size * size);
     float blur = exp2(max(detailFade.z - lod, 0.0) * (1.0 - amount));
-    detail = textureGrad(nightTiles, vec3(local, layer), dx * blur, dy * blur).r;
+    // Diffuse part of the light over a two-pixel footprint so small towns
+    // retain a soft glow as the camera crosses them.
+    vec3 coord = vec3(local, layer);
+    float core = textureGrad(nightTiles, coord, dx * blur, dy * blur).r;
+    float halo = textureGrad(nightTiles, coord, dx * max(blur, 2.0), dy * max(blur, 2.0)).r;
+    detail = mix(core, halo, 0.5);
   }
   return mix(global, detail, smoothstep(0.0, 0.5, amount));
 }

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { BETA_M, BETA_R, H_M, H_R, SUN_ABOVE_AIR, airAboveAlbedo, clearSkyLight, lightThroughAir, verticalTransmittance } from '../src/app/render/airLight';
-import { type CloudsBelow, type CraftLight, cirrusCoverAt, cloudCoverAt, craftLight, levelLight, luminance } from '../src/app/render/craftLight';
+import { type CloudsBelow, type CraftLight, cirrusCoverAt, cloudCoverAt, craftLight, levelLight, luminance, meterCloudCover } from '../src/app/render/craftLight';
 import { AIR_GLSL, HAZE_BACKSCATTER, type SkyLights, SUN_ABOVE_AIR as SUN_ABOVE_AIR_GLSL, skyLights } from '../src/app/render/lighting';
 import { moonPosition } from '../src/shared/geo/solar';
 import { type Vec3, cross, dot, normalize, scale } from '../src/shared/geo/vec';
@@ -166,6 +166,19 @@ describe('light on a craft', () => {
     expect(dot(moonless.keyDir, north)).toBeCloseTo(-0.36, 2);
   });
 
+  it('clears the aircraft and its lamps under a nighttime overcast, even at full moon', () => {
+    const overcast = { frame: uniformClouds(1), top: 1.004 };
+    for (const altitude of [0, CRUISE_DISPLAY]) {
+      expect(lit(FULL_MOON, -18, altitude, overcast)).toEqual(lit(FULL_MOON, -18, altitude));
+    }
+    const veil = (degrees: number) => lit(FULL_MOON, degrees, 0, overcast).veil;
+    expect(veil(0)).toBeCloseTo(veil(30), 6);
+    expect(veil(-3) / veil(0)).toBeCloseTo(0.90, 2);
+    expect(veil(-6) / veil(0)).toBeCloseTo(0.60, 2);
+    expect(veil(-9) / veil(0)).toBeCloseTo(0.21, 2);
+    expect(veil(-12)).toBeCloseTo(0, 8);
+  });
+
   it('throws more light up from a cloud deck than from clear ground', () => {
     const clear = lit(utc, 40);
     const overcast = lit(utc, 40, CRUISE_DISPLAY, { frame: uniformClouds(1), top: 1.004 });
@@ -190,6 +203,9 @@ describe('light on a craft', () => {
     const wind = new THREE.DataTexture(new Uint8Array(4 * n).fill(128), CLOUD_GRID.nx, CLOUD_GRID.ny, THREE.RGBAFormat);
     const step = { cloud: new THREE.DataTexture(two, CLOUD_GRID.nx, CLOUD_GRID.ny, THREE.RGFormat), wind };
     const frame = { a: step, b: step, blend: 0, presence: 1, ageA: 0, ageB: 0 };
+    expect(meterCloudCover(null)).toBeNull();
+    expect(meterCloudCover(frame)!([0, 0, 1])).toBeCloseTo(0.32);
+    expect(meterCloudCover(uniformClouds(1))!([0, 0, 1])).toBeCloseTo(0.95);
     expect(cirrusCoverAt(frame, [0, 0, 1])).toBeCloseTo(1, 5);
     const cirrus = 1 + (10_500 * 12) / 6_371_000;
     const clear = lit(utc, 40);

@@ -24,6 +24,8 @@ export function seeded(seed: number): () => number {
 
 /** Texels along each side of the texture. */
 export const SHAPE_SIZE = 64;
+/** Mean red channel of the seeded volume, used to centre fine displacements around zero. */
+export const BILLOW_MEAN = 0.646;
 /** Lattice cells along each side: 4 texels a cell, so trilinear filtering keeps the domes round. */
 export const SHAPE_CELLS = 16;
 /** The gradient is stored in 8 bits as 128 + 127 g / SHAPE_SLOPE_RANGE, g per unit of texture coordinate. */

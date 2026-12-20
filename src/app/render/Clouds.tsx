@@ -1,12 +1,13 @@
+import { CLOUD_VISIBILITY_GLSL } from './cloudCrossing';
 import { useEffect, useMemo } from 'react';
 import * as THREE from 'three';
 import type { NormalizedSceneV1 } from '../../shared/scene/types';
 import { CLOUD_GRID, type CloudField, cloudBlendAt, cloudFieldsFor } from '../../shared/weather/gfs';
 import { decodeGrib2 } from '../../shared/weather/grib2';
 import { HOLD_MINUTES } from '../../shared/scene/constants';
-import { AIR_GLSL, CITY_GLSL, LIGHT_GLSL, type SkyLights, lightUniforms, setLightUniforms } from './lighting';
+import { AIR_GLSL, LIGHT_GLSL, type SkyLights, lightUniforms, setLightUniforms } from './lighting';
 import { PLANE_SHADOW_GLSL, type ShadowCaster, planeShadowUniforms, setPlaneShadowUniforms } from './planeShadow';
-import { COVER_LEVELS, EROSION, EROSION_OFFSET, EROSION_SCALE, LOBE_CORE, LOBE_EDGE, SHAPE_CELLS, SHAPE_SIZE, SHAPE_SLOPE_RANGE, cellularShapes, coverTables } from './cloudShapes';
+import { BILLOW_MEAN, COVER_LEVELS, EROSION, EROSION_OFFSET, EROSION_SCALE, LOBE_CORE, LOBE_EDGE, SHAPE_CELLS, SHAPE_SIZE, SHAPE_SLOPE_RANGE, cellularShapes, coverTables } from './cloudShapes';
 import { skyLightGlsl, skyTexture } from './skyLight';
 import { airAboveAlbedo } from './airLight';
 import { sceneDefines, useLinearScene } from './display';
@@ -94,6 +95,8 @@ const COVER_EXPONENT = 0.3;
  * with neither north nor east, nor with each other: facets that survive filtering don't read as a grid.
  */
 const SHAPE_ROTATION = rotation([0.36, 0.48, 0.8], 0.9);
+const PUFF_ROTATION = rotation([0.45, -0.8, 0.2], 1.6);
+const TUFT_ROTATION = rotation([0.7, 0.4, -0.4], 2.8);
 const EROSION_ROTATION = rotation([-0.62, 0.3, 0.72], 2.1);
 /**
  * Detail fades toward its mean as it shrinks on screen, measured in pixels per lobe: the finer octave's over 3–8
@@ -268,6 +271,7 @@ uniform sampler2D windA;
 uniform sampler2D windB;
 uniform float cloudBlend;
 uniform float cloudPresence;
+${CLOUD_VISIBILITY_GLSL}
 uniform float cloudAgeA; // seconds since field A's time (capped)
 uniform float cloudAgeB; // seconds until field B's time (capped)
 
@@ -406,11 +410,9 @@ precision highp sampler3D;
 ${CLOUD_BRIGHTNESS_GLSL}
 uniform sampler3D noise;
 uniform vec4 coverLevels[${COVER_LEVELS + 1}]; // cut-off with the finer octave, without it, and the mean of each
-uniform sampler2D nightMap;
 uniform vec4 detail; // x: phase of layer 1 (0–1), y: its cycle, z: cycle of layer 2 (half a period behind)
 ${LIGHT_GLSL}
 ${AIR_GLSL}
-${CITY_GLSL}
 ${CLOUD_GLSL}
 ${PLANE_SHADOW_GLSL}
 ${skyLightGlsl(2)}
@@ -433,6 +435,20 @@ void shapeTexels(vec3 p, vec3 seed, out vec4 a, out vec4 b) {
   b = texture(noise, EROSION_ROTATION * p * ${(SHAPE_SCALE * EROSION_SCALE).toFixed(2)} + seed + ${EROSION_OFFSET.toFixed(2)});
 }
 
+// Smaller billows about 14 and 6 km across. Centre the displacement on the texture's
+// mean so these break up a rim without systematically eating into the weather field.
+// Return height and its Earth-frame gradient in the same units as the broad lobes.
+vec4 smallBillows(vec3 p, vec3 seed, float puffs, float tufts) {
+  const float meanHeight = ${BILLOW_MEAN.toFixed(3)};
+  vec4 puff = textureLod(noise, ${PUFF_ROTATION.glsl} * p * 7.0 + seed + 0.23, 0.0);
+  vec4 result = puffs * 0.17 * vec4(puff.r - meanHeight, 7.0 * (${PUFF_ROTATION.inverse} * shapeSlope(puff)));
+  if (tufts > 0.0) {
+    vec4 tuft = textureLod(noise, ${TUFT_ROTATION.glsl} * p * 16.0 + seed + 0.71, 0.0);
+    result += tufts * 0.065 * vec4(tuft.r - meanHeight, 16.0 * (${TUFT_ROTATION.inverse} * shapeSlope(tuft)));
+  }
+  return result;
+}
+
 // How much of a lobe is at shape s, carved at cut: soft at the rim, opaque in the core. The rim's softness includes
 // what one pixel spans of the carved shape, so edges stay about a pixel soft at any distance.
 float lobe(float s, float cut, float edge) {
@@ -443,6 +459,16 @@ float lobe(float s, float cut, float edge) {
 vec4 coverLevel(float x) {
   int i = min(int(x), ${COVER_LEVELS - 1});
   return mix(coverLevels[i], coverLevels[i + 1], x - float(i));
+}
+
+// Sample the same wind-drifted billows along the Sun ray. Over half a cell we approximate the
+// wind and water as constant. Only the broad tops cast shadows, so fine erosion doesn't shimmer.
+// Explicit LOD keeps these reads valid when nearby fragments skip the shadow calculation.
+float billowShadow(vec3 coord, float height, vec3 stepUv, float rayRise, float relief) {
+  float nearRise = (textureLod(noise, coord + stepUv, 0.0).r - height) * relief;
+  float farRise = (textureLod(noise, coord + 2.0 * stepUv, 0.0).r - height) * relief;
+  float obstruction = max(nearRise - rayRise, farRise - 2.0 * rayRise);
+  return smoothstep(-0.12, 0.22, obstruction);
 }
 
 // Brightness of a cloud top with normal N on the shell at n, lit from direction l. A level deck catches light a
@@ -457,10 +483,15 @@ float deckLight(vec3 N, vec3 n, vec3 l) {
 // the deck sits above part of the air, so a high Sun is a little bluer there than on the ground. The deck has depth:
 // its lowest cloud loses the light at the ground's terminator and its top a few degrees later (where the planet's
 // limb hides the light from it), so the deck dims gradually instead of all at once.
-vec3 deckSunlight(vec3 n, vec3 l) {
+vec3 deckSunlight(vec3 n, vec3 l, float peak, float relief) {
   vec3 top = n * ${CLOUD_RADIUS.toFixed(4)};
   float altitude = asin(clamp(dot(n, l), -1.0, 1.0));
-  float lit = smoothstep(-${Math.acos(1 / CLOUD_RADIUS).toFixed(5)}, 0.01, altitude);
+  // The last shaft of light recedes up the billow. At zero relief (also
+  // used for moonlight), keep the integrated response of the whole deck.
+  const float dip = ${Math.acos(1 / CLOUD_RADIUS).toFixed(5)};
+  float lit = smoothstep(-dip, 0.01, altitude);
+  float local = smoothstep(-dip * mix(0.30, 1.0, peak), 0.01 - dip * peak * 0.74, altitude);
+  lit = mix(lit, local, relief);
   return exp(-extinction(columnToLight(top, l))) * SUN_ABOVE_AIR * lit;
 }
 
@@ -495,10 +526,12 @@ vec4 deck(vec3 n) {
   shapeTexels(p2, seed2, a2, b2);
   float w1 = 1.0 - abs(2.0 * detail.x - 1.0);
 
-  // How many pixels a lobe spans here. Detail too small to draw fades toward its mean instead of aliasing: the finer
-  // octave first, then the lobes themselves, so a whole-globe view shows a soft deck rather than speckle.
+  // Fade each octave toward its mean as it gets too small to resolve.
+  // Measure both copies so resetting the invisible wind phase cannot change the visible one's detail.
   vec3 q = SHAPE_ROTATION * p1 * ${SHAPE_SCALE.toFixed(1)};
-  float lobePixels = ${(1 / SHAPE_CELLS).toFixed(5)} / max(max(length(dFdx(q)), length(dFdy(q))), 1e-7);
+  vec3 q2 = SHAPE_ROTATION * p2 * ${SHAPE_SCALE.toFixed(1)};
+  float footprint = mix(max(length(dFdx(q2)), length(dFdy(q2))), max(length(dFdx(q)), length(dFdy(q))), w1);
+  float lobePixels = ${(1 / SHAPE_CELLS).toFixed(5)} / max(footprint, 1e-7);
   float fine = smoothstep(${FINE_PIXELS[0].toFixed(1)}, ${FINE_PIXELS[1].toFixed(1)}, lobePixels / ${EROSION_SCALE.toFixed(2)});
   float lobes = smoothstep(${LOBE_PIXELS[0].toFixed(1)}, ${LOBE_PIXELS[1].toFixed(1)}, lobePixels);
 
@@ -509,16 +542,24 @@ vec4 deck(vec3 n) {
   float water = cloudOpacity(n, true);
   float cover = pow(water, ${COVER_EXPONENT.toFixed(2)});
   vec4 cut = coverLevel(clamp(1.0 - cover, 0.0, 1.0) * ${COVER_LEVELS.toFixed(1)});
-  // Each copy: the lobes eroded by the finer octave, or, where that octave is too small to draw, the lobes alone
-  // at their own levels. Rims widen by a pixel's span of the shape (the copies' spans match; one is measured).
-  float eroded1 = a1.r - ${EROSION.toFixed(2)} * (1.0 - b1.r);
-  float eroded2 = a2.r - ${EROSION.toFixed(2)} * (1.0 - b2.r);
-  float edgeEroded = ${LOBE_EDGE.toFixed(3)} + fwidth(eroded1);
-  float edgeLobes = ${LOBE_EDGE.toFixed(3)} + fwidth(a1.r);
-  float o1 = mix(lobe(a1.r, cut.y, edgeLobes), lobe(eroded1, cut.x, edgeEroded), fine);
-  float o2 = mix(lobe(a2.r, cut.y, edgeLobes), lobe(eroded2, cut.x, edgeEroded), fine);
+  // Skip unresolved scales and clear sky. The samples use explicit LOD, and the
+  // derivatives below run in uniform control flow even at the edge of the deck.
+  float puffs = smoothstep(3.0, 8.0, lobePixels / 7.0);
+  float tufts = smoothstep(2.5, 5.0, lobePixels / 16.0);
+  vec4 small1 = vec4(0.0), small2 = vec4(0.0);
+  if (water > 0.0 && puffs > 0.0) {
+    // Sheltered folds stay smoother than exposed clumps.
+    small1 = mix(0.42, 1.12, smoothstep(0.42, 0.86, b1.r)) * smallBillows(p1 * ${SHAPE_SCALE.toFixed(1)}, seed1, puffs, tufts);
+    small2 = mix(0.42, 1.12, smoothstep(0.42, 0.86, b2.r)) * smallBillows(p2 * ${SHAPE_SCALE.toFixed(1)}, seed2, puffs, tufts);
+  }
+  float eroded1 = a1.r - ${EROSION.toFixed(2)} * (1.0 - b1.r) + small1.x;
+  float eroded2 = a2.r - ${EROSION.toFixed(2)} * (1.0 - b2.r) + small2.x;
+  const float rim = ${LOBE_EDGE.toFixed(3)};
+  float o1 = mix(lobe(a1.r, cut.y, rim + fwidth(a1.r)), lobe(eroded1, cut.x, rim + fwidth(eroded1)), fine);
+  float o2 = mix(lobe(a2.r, cut.y, rim + fwidth(a2.r)), lobe(eroded2, cut.x, rim + fwidth(eroded2)), fine);
   float mean = mix(cut.w, cut.z, fine);
-  float occupied = mix(mean, mix(o2, o1, w1), lobes);
+  float visible = mix(o2, o1, w1);
+  float occupied = mix(mean, visible, lobes);
   float density = min(1.0, occupied * water / max(mean, 1e-3));
   float alpha = density * 0.95;
 
@@ -526,9 +567,12 @@ vec4 deck(vec3 n) {
   // they fade. Only the billows tilt the normal: their gradient comes with the texture reads, while the water's
   // would need more reads of the cubic field.
   float thickness = water / max(cover, 1e-3);
-  vec3 lobeSlope = SHAPE_UNROTATION * mix(shapeSlope(a2), shapeSlope(a1), w1);
-  vec3 fineSlope = EROSION_UNROTATION * mix(shapeSlope(b2), shapeSlope(b1), w1);
-  vec3 rise = thickness * lobes * ${SHAPE_SCALE.toFixed(1)} * (lobeSlope + fine * ${(EROSION * EROSION_SCALE).toFixed(3)} * fineSlope);
+  // Weight the normals by visible cloud, so a clear gap in one copy cannot shade the other.
+  float weight = w1 * mix(mean, o1, lobes) / max(occupied, 1e-5);
+  vec4 small = mix(small2, small1, weight);
+  vec3 lobeSlope = SHAPE_UNROTATION * mix(shapeSlope(a2), shapeSlope(a1), weight);
+  vec3 fineSlope = EROSION_UNROTATION * mix(shapeSlope(b2), shapeSlope(b1), weight);
+  vec3 rise = thickness * lobes * ${SHAPE_SCALE.toFixed(1)} * (lobeSlope + fine * ${(EROSION * EROSION_SCALE).toFixed(3)} * fineSlope + small.yzw);
   rise = (rise - n * dot(rise, n)) * ${CLOUD_RELIEF.toFixed(4)};
   vec3 N = normalize(n - rise * min(1.0, ${MAX_CLOUD_SLOPE.toFixed(2)} / max(length(rise), 1e-6)));
 
@@ -539,7 +583,33 @@ vec4 deck(vec3 n) {
   vec3 sun = normalize(sunDir);
   // The high layer shades the deck where the light crosses it on the way down.
   vec3 top = n * ${CLOUD_RADIUS.toFixed(4)};
-  vec3 color = deckSunlight(n, sun) * deckLight(N, n, sun) * reflectance * planeShadow(n) * cirrusShadow(top, sun);
+  float height = mix(mix(a2.r, a1.r, weight), mix(eroded2, eroded1, weight) + ${(EROSION * 0.5).toFixed(2)}, fine);
+  float peak = smoothstep(0.24, 0.90, height);
+  float relief = thickness * lobes;
+  float elevation = dot(n, sun);
+  vec3 color = deckSunlight(n, sun, peak, relief) * deckLight(N, n, sun) * reflectance * planeShadow(n) * cirrusShadow(top, sun);
+  color *= mix(1.0, mix(0.56, 1.24, smoothstep(0.18, 0.85, height)), relief);
+  color *= exp(4.0 * small.x * thickness);
+
+  // At grazing angles, highlight the sun-facing shoulders of each billow.
+  // The effect vanishes as the camera pulls back and individual folds disappear.
+  float grazing = 1.0 - smoothstep(-0.03, 0.18, elevation);
+  float facing = smoothstep(-0.20, 0.32, dot(N, sun) - elevation);
+  color *= grazingSun(elevation) * mix(1.0, 0.16 + peak * (1.25 + 2.1 * facing), grazing * relief);
+
+  // One step is a quarter cell (about 25 km). Measure the ray's climb in units of cloud
+  // relief. Once it climbs a full lobe plus the soft edge in one step nothing can block it. Blend the two
+  // copies' shadows with their visible cover so a disappearing lobe casts no ghost.
+  const float stepSize = ${(0.25 / (SHAPE_CELLS * SHAPE_SCALE)).toFixed(8)};
+  float rayRise = stepSize * max(elevation, 0.0) / (${CLOUD_RELIEF.toFixed(4)} * sqrt(max(1.0 - elevation * elevation, 1e-6)));
+  if (alpha > 0.0 && elevation > -0.1 && rayRise < relief + 0.12 && relief > 0.0) {
+    vec3 stepUv = SHAPE_ROTATION * normalize(sun - n * elevation) * (stepSize * ${SHAPE_SCALE.toFixed(1)});
+    float shade1 = billowShadow(q + seed1, a1.r, stepUv, rayRise, relief);
+    float shade2 = billowShadow(q2 + seed2, a2.r, stepUv, rayRise, relief);
+    float shade = mix(o2 * shade2, o1 * shade1, w1) / max(visible, 1e-3);
+    // Diffuse transmission keeps shaded cloud luminous. Skylight and city light are added separately.
+    color *= 1.0 - 0.65 * shade * relief;
+  }
 
   // Light from the clear sky above (skyLight.ts): blue, and lit for a while after the Sun has set on the deck.
   // Slopes take more of the sky they face, so billow sides turned from the Sun take on its blue-grey. Thick cloud
@@ -548,9 +618,9 @@ vec4 deck(vec3 n) {
   // Moon lights the same sky, scaled like its direct light.
   float tau = -log(1.0 - min(alpha, 0.98));
   vec3 thin = skyThinning(tau);
-  color += skyLight(n, sun, 0.0, N, ${CLOUD_SHADING.toFixed(2)}, thin) * albedo;
+  color += skyLight(n, sun, 0.0, N, ${CLOUD_SHADING.toFixed(2)}, thin) * albedo * twilightSky(elevation);
   if (moonlight > 0.0) {
-    color += moonlight * (deckSunlight(n, moonDir) * deckLight(N, n, moonDir) * reflectance * cirrusShadow(top, moonDir) + skyLight(n, moonDir, 0.0, N, ${CLOUD_SHADING.toFixed(2)}, thin) * albedo);
+    color += moonlight * (deckSunlight(n, moonDir, 0.0, 0.0) * deckLight(N, n, moonDir) * reflectance * cirrusShadow(top, moonDir) + skyLight(n, moonDir, 0.0, N, ${CLOUD_SHADING.toFixed(2)}, thin) * albedo);
   }
 
   // The clear air above sends part of the deck's light back down onto it, and the deck reflects that too.
@@ -558,14 +628,7 @@ vec4 deck(vec3 n) {
   color /= 1.0 - vec3(${DECK_RETURN.map((x) => x.toFixed(5)).join(', ')}) * albedo;
   #endif
 
-  // City light scattered up through the cloud from below (routereplay cityglow.py): spread a little, and
-  // strongest through moderate cloud; thick cloud swallows it. The spread is the lights map two mip levels
-  // down, sampled cubically: bilinear sampling there turns every town into a soft square.
-  vec2 uv = vec2(atan(-n.z, n.x) / (2.0 * PI) + 0.5, asin(clamp(n.y, -1.0, 1.0)) / PI + 0.5);
-  float penetration = 0.7 * exp(-tau) + 0.3 * exp(-0.4 * tau);
-  float spread = cubicSample(nightMap, uv, vec2(textureSize(nightMap, 2)), 2.0).r;
-  color += cityLights(n, spread) * 0.5 * penetration;
-  return vec4(color, alpha);
+  return vec4(color, alpha * cloudVisibility(elevation));
 }
 `;
 
@@ -678,14 +741,18 @@ void main() {
   // Lit like the deck, without billows: sunlight reddened by the air above the layer, the sky above it (its own
   // row of the table), and the Moon. Ice is white: it reflects like a thick deck, per unit of opacity.
   vec3 sun = normalize(sunDir);
-  vec3 color = layerLight(n, sun) * CLOUD_BRIGHTNESS;
-  color += skyLight(n, sun, 1.0, n, 0.0, vec3(1.0));
+  // High ice holds the pink afterglow above the shadowed deck.
+  float mu = dot(n, sun);
+  float afterglow = 1.0 - smoothstep(-0.07, 0.075, mu);
+  vec3 color = layerLight(n, sun) * grazingSun(mu) * CLOUD_BRIGHTNESS;
+  color *= mix(vec3(1.0), vec3(0.86, 1.20, 1.42), afterglow);
+  color += skyLight(n, sun, 1.0, n, 0.0, vec3(1.0)) * twilightSky(mu);
   if (moonlight > 0.0) color += moonlight * (layerLight(n, moonDir) * CLOUD_BRIGHTNESS + skyLight(n, moonDir, 1.0, n, 0.0, vec3(1.0)));
   #ifdef LINEAR_SCENE
   color /= 1.0 - vec3(${CIRRUS_RETURN.map((x) => x.toFixed(5)).join(', ')});
   #endif
 
-  gl_FragColor = vec4(color, alpha);
+  gl_FragColor = vec4(color, alpha * cloudVisibility(mu));
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }
@@ -746,21 +813,18 @@ export interface CloudFrame {
 export interface DeckLook {
   frame: CloudFrame;
   lights: SkyLights;
-  /** The global night map, for the city light the deck lets up through it. */
-  night: THREE.Texture;
   /** The aircraft that shade its tops (planeShadow.ts); each is left off while it is under the deck. */
   shadows: readonly ShadowCaster[];
 }
 
 /** Uniforms for DECK_GLSL; keep them current with setDeckUniforms. */
-function deckUniforms(night: THREE.Texture): Record<string, THREE.IUniform> {
+function deckUniforms(): Record<string, THREE.IUniform> {
   return {
     ...cloudUniforms(),
     ...lightUniforms(),
     ...planeShadowUniforms(),
     noise: { value: cloudShapes().texture },
     coverLevels: { value: cloudShapes().levels },
-    nightMap: { value: night },
     skyTable: { value: skyTexture(SKY_LAYERS) },
     detail: { value: new THREE.Vector4() },
   };
@@ -778,7 +842,6 @@ function setDeckUniforms(u: Record<string, THREE.IUniform>, look: DeckLook): voi
   setLightUniforms(u, look.lights);
   setDetailUniform(u, look.frame);
   setPlaneShadowUniforms(u, look.shadows, look.lights.sun, 'deck');
-  u.nightMap!.value = look.night;
 }
 
 /**
@@ -794,7 +857,7 @@ export function veilMaterial(linear: boolean, graphics: boolean): THREE.ShaderMa
   return new THREE.ShaderMaterial({
     defines: sceneDefines(linear),
     uniforms: {
-      ...deckUniforms(blankTexture(0)),
+      ...deckUniforms(),
       earthFromWorld: { value: new THREE.Matrix4() },
       veilEye: { value: new THREE.Vector3() },
       veilStrength: { value: 0 },
@@ -845,13 +908,11 @@ export function aimVeil(material: THREE.ShaderMaterial, earth: THREE.Object3D, c
 export function Clouds({
   frame,
   lights,
-  night,
   segments,
   shadows = [],
 }: {
   frame: CloudFrame;
   lights: SkyLights;
-  night: THREE.Texture;
   segments: number;
   shadows?: readonly ShadowCaster[];
 }) {
@@ -860,16 +921,19 @@ export function Clouds({
     () =>
       new THREE.ShaderMaterial({
         defines: sceneDefines(linear),
-        uniforms: deckUniforms(night),
+        uniforms: deckUniforms(),
         vertexShader: cloudVertex,
         fragmentShader: cloudFragment,
         // Blended but kept in the opaque pass, before the aircraft. One under the deck is veiled by veilMaterial.
         blending: THREE.CustomBlending,
         blendSrc: THREE.SrcAlphaFactor,
         blendDst: THREE.OneMinusSrcAlphaFactor,
+        // The sky is already opaque. Preserve that alpha on direct-to-canvas captures.
+        blendSrcAlpha: THREE.ZeroFactor,
+        blendDstAlpha: THREE.OneFactor,
         depthWrite: false,
       }),
-    [night, linear],
+    [linear],
   );
   const high = useMemo(
     () =>
@@ -887,13 +951,16 @@ export function Clouds({
         blending: THREE.CustomBlending,
         blendSrc: THREE.SrcAlphaFactor,
         blendDst: THREE.OneMinusSrcAlphaFactor,
+        // The sky is already opaque. Preserve that alpha on direct-to-canvas captures.
+        blendSrcAlpha: THREE.ZeroFactor,
+        blendDstAlpha: THREE.OneFactor,
         depthWrite: false,
       }),
     [linear],
   );
   useEffect(() => () => material.dispose(), [material]);
   useEffect(() => () => high.dispose(), [high]);
-  setDeckUniforms(material.uniforms, { frame, lights, night, shadows });
+  setDeckUniforms(material.uniforms, { frame, lights, shadows });
   setCloudUniforms(high.uniforms, frame);
   setLightUniforms(high.uniforms, lights);
   setDetailUniform(high.uniforms, frame);

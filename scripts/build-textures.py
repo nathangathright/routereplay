@@ -10,8 +10,8 @@ directories are left untouched. Requires Pillow with WebP support, NumPy, and Sc
 
 Usage: python3 -I scripts/build-textures.py [part ...]
 
-With no parts, everything is built and the manifest rewritten. Naming parts (day, night, night-detail, water,
-relief) builds only those and replaces their records in the existing manifest.
+With no parts, everything is built and the manifest rewritten. Naming parts (day, day-detail, fine-detail, night-fine, night, night-detail, night-atlas, water,
+relief, height, ocean, coast, elevation, ridges) builds only those and replaces their records in the existing manifest.
 """
 import base64
 import calendar
@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 from scipy.io import netcdf_file
-from scipy.ndimage import uniform_filter1d
+from scipy.ndimage import gaussian_filter, uniform_filter1d
 
 Image.MAX_IMAGE_PIXELS = None  # the Blue Marble sources are 21600x10800
 
@@ -93,6 +93,7 @@ WATER_WIDTHS = DAY_WIDTHS
 # cell (2.5 arc minutes) in 18 bands of latitude. The offline renderer reads every 20th cell of the same grid.
 ETOPO_PAGE = 'https://www.ncei.noaa.gov/products/etopo-global-relief-model'
 ETOPO_DATASET = 'https://coastwatch.pfeg.noaa.gov/erddap/griddap/ETOPO_2022_v1_15s.html'
+COAST_URL = 'https://coastwatch.pfeg.noaa.gov/erddap/griddap/ETOPO_2022_v1_15s.nc?z%5B{first}:4:{last}%5D%5B2:4:86398%5D'
 ETOPO_URL = 'https://coastwatch.pfeg.noaa.gov/erddap/griddap/ETOPO_2022_v1_15s.nc?z%5B{first}:10:{last}%5D%5B5:10:86399%5D'
 ETOPO_CREDIT = 'NOAA National Centers for Environmental Information (ETOPO 2022 15 Arc-Second Global Relief Model)'
 # Relief maps by quality. Each texel averages 2×2 or 4×4 samples: standard is the offline renderer's
@@ -163,7 +164,7 @@ def build_water_masks(files):
 
 
 def etopo():
-    """ETOPO 2022 every 10th cell, clamped at sea level: 4320 rows from the north, 8640 columns from -180°."""
+    """ETOPO 2022 every 10th cell, including the sea floor: 4320 rows from the north, 8640 columns from -180°."""
     bands = []
     for band in range(18):
         first = 2400 * band + 5
@@ -178,7 +179,7 @@ def etopo():
                 time.sleep(30)
         with netcdf_file(path, mmap=False) as nc:
             bands.append(np.array(nc.variables['z'][:], np.float32))
-    return np.maximum(np.concatenate(bands)[::-1], 0)  # ERDDAP's rows run south to north
+    return np.concatenate(bands)[::-1]  # ERDDAP's rows run south to north
 
 
 def lake_mask(width, height):
@@ -212,8 +213,93 @@ def relief_map(heights, lakes):
     return np.dstack([encode(-east / length), encode(-north / length), np.zeros(heights.shape, np.uint8)])
 
 
-def build_relief(files):
+def build_ocean(files):
+    """Seasonal Aqua MODIS colour proxy and inland-water exclusion, both linear."""
+    source = 'https://coastwatch.pfeg.noaa.gov/erddap/griddap/erdMH1chlamday'
+    url = source + '.nc?chlorophyll%5B204:1:215%5D%5B2:4:4318%5D%5B2:4:8638%5D'
+    with netcdf_file(fetch(url, 'modis-ocean-2020.nc'), mmap=False) as nc:
+        data = nc.variables['chlorophyll'][:]
+        assert data.shape == (12, 1080, 2160) and nc.variables['latitude'][0] > 89
+        # Log scale from 0.03 to 3 mg/m³. Don't count clouds or polar darkness as clear water.
+        valid = np.isfinite(data) & (data > 0)
+        signal = np.log10(np.clip(np.where(valid, data, 0.03) / 0.03, 1, 100)) * 0.5
+        def smooth(grid):
+            return gaussian_filter(grid.astype(np.float32), 1.1, mode=('nearest', 'wrap'))
+        weight = smooth(valid.sum(axis=0))
+        pigment = smooth(signal.sum(axis=0)) / np.maximum(weight, 1e-6)
+        # Ease missing coverage to a quiet blue. Keep coastal values on both sides of the shoreline.
+        pigment = 0.32 + (pigment - 0.32) * np.minimum(weight, 1)
+        # Smooth each month against its neighbours, with the annual map as a
+        # prior. A missing month never becomes a black hole or a hard boundary.
+        h, w = pigment.shape
+        marine = ~lake_mask(w, h)
+        observations = valid.astype(np.float32)
+        for m in range(12):
+            def seasonal(grid):
+                return smooth(grid[m] + 0.35 * (grid[m - 1] + grid[(m + 1) % 12]))
+            colour = (seasonal(signal) + 0.85 * pigment) / (seasonal(observations) + 0.85)
+            pixels = np.stack([np.rint(colour * 255), marine * 255, np.zeros_like(pigment)], axis=-1)
+            out = OUT / f'earth-ocean-{m + 1:02d}.webp'
+            Image.fromarray(pixels.astype(np.uint8)).save(out, 'WEBP', lossless=True, method=4)
+            files.append(record(
+                out, kind='earth-ocean', width=w, height=h, month=m + 1, source=source + '.html', url=url,
+                credit='NASA/GSFC Ocean Biology Processing Group, Aqua MODIS (2020) via NOAA CoastWatch; Natural Earth lakes',
+                license='Public domain (NASA and Natural Earth)',
+            ))
+
+
+def build_coast(files):
+    """Filter shallow banks separately from land, keeping the existing terrain and GPU layout."""
+    # The ETOPO grid is south first. Encode each band before resizing so small
+    # banks survive averaging with deep channels. Zero is the 180 m shelf limit.
+    shape = (21600, 10800)
+    codes = Image.new('L', shape)
+    coverage = Image.new('L', shape)
+    for band in range(18):
+        first = 2400 * band + 2
+        url = COAST_URL.format(first=first, last=first + 2396)
+        path = fetch(url, f'etopo2022-15s-step4-{band:02d}.nc')
+        with netcdf_file(path, mmap=False) as nc:
+            z = nc.variables['z'][:][::-1]
+            assert z.shape == (600, 21600)
+            sea = z < 0
+            optical = 64 - 16 * np.log2(1 + np.clip(-z, 0, 180) / 12)
+            offset = (0, 600 * (17 - band))
+            codes.paste(Image.fromarray(np.rint(optical * sea).astype(np.uint8)), offset)
+            coverage.paste(Image.fromarray(sea.astype(np.uint8) * 255), offset)
+    for width in DAY_WIDTHS:
+        size = (width, width // 2)
+        def shrink(image):
+            return np.asarray(image.resize(size, Image.Resampling.BILINEAR), np.float32)
+        # Exclude land from the average rather than ringing every island in turquoise.
+        weight = shrink(coverage)
+        seabed = np.clip(np.rint(shrink(codes) * 255 / np.maximum(weight, 1)), 0, 64)
+        terrain = np.asarray(Image.open(OUT / f'earth-height-{width}.webp').convert('L'))
+        combined = np.where(terrain > 64, terrain, np.where(weight > 32, seabed, 0)).astype(np.uint8)
+        out = OUT / f'earth-coast-{width}.webp'
+        Image.fromarray(combined).save(out, 'WEBP', lossless=True, method=4)
+        files.append(record(out, kind='earth-coast', width=width, height=width // 2,
+                            source=ETOPO_PAGE, url=ETOPO_DATASET, credit=ETOPO_CREDIT, license='Public domain (NOAA)'))
+
+
+def build_height(files):
+    """Keep the continental shelf and terrestrial relief in a single linear data channel."""
     samples = etopo()
+    # Stop at the shelf break. Deeper basins should all read as open ocean.
+    encoded = np.clip(samples, -256, 7640)
+    encoded = np.rint(64 + encoded / np.where(encoded < 0, 4, 40)).astype(np.uint8)
+    for width in DAY_WIDTHS:
+        image = Image.fromarray(encoded).resize((width, width // 2), Image.Resampling.BILINEAR)
+        out = OUT / f'earth-height-{width}.webp'
+        image.save(out, 'WEBP', lossless=True, method=4)
+        files.append(record(
+            out, kind='earth-height', width=width, height=width // 2,
+            source=ETOPO_PAGE, url=ETOPO_DATASET, credit=ETOPO_CREDIT, license='Public domain (NOAA)',
+        ))
+
+
+def build_relief(files):
+    samples = np.maximum(etopo(), 0)
     for quality, (w, h) in RELIEF_SIZES.items():
         n = samples.shape[1] // w
         heights = samples.reshape(h, n, w, n).mean(axis=(1, 3))
@@ -247,6 +333,272 @@ def build_day(files):
                 out, kind='earth-day', month=month, width=width, height=width // 2,
                 source=BMNG_PAGE, url=url, credit=BMNG_CREDIT, license=NASA_LICENSE,
             ))
+
+
+def land_cells():
+    water = Image.open(OUT / 'earth-water-8192.webp').convert('L')
+    cells = []
+    for row in range(18):
+        for col in range(36):
+            box = (col * 8192 // 36, (17-row) * 4096 // 18, (col+1) * 8192 // 36, (18-row) * 4096 // 18)
+            if water.crop(box).getextrema()[0] < 128:
+                cells.append(row * 36 + col)
+    return cells
+
+
+def build_elevation(files):
+    """One arc minute ETOPO, registered to the 600-pixel monthly cells."""
+    cells = land_cells()
+    out = OUT / 'elevation'
+    out.mkdir(exist_ok=True)
+    for old in out.glob('*.webp'):
+        old.unlink()
+    world = np.empty((10800, 21600), np.uint8)
+    for band in range(18):
+        first = 2400 * band + 2
+        url = COAST_URL.format(first=first, last=first + 2396)
+        with netcdf_file(fetch(url, f'etopo2022-15s-step4-{band:02d}.nc'), mmap=False) as nc:
+            z = nc.variables['z'][:][::-1]
+            y = (17 - band) * 600
+            world[y:y+600] = np.rint(np.clip(z / 35, 0, 255)).astype(np.uint8)
+
+    def write(cell):
+        row, col = divmod(cell, 36)
+        x = (col * 600 + np.arange(-4, 604)) % 21600
+        y = np.clip((17 - row) * 600 + np.arange(-4, 604), 0, 10799)
+        tile = Image.fromarray(world[np.ix_(y, x)])
+        tile.save(out / f'{cell}.webp', 'WEBP', lossless=True, method=4)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(write, cells))
+    files.append(record_dir(out, kind='earth-elevation', degrees=10, width=608, gutter=4, metresPerStep=35,
+                            source=ETOPO_PAGE, url=ETOPO_DATASET, credit=ETOPO_CREDIT, license='Public domain (NOAA)'))
+
+
+def build_ridges(files):
+    # A steep mountain chain can occupy only part of a mostly flat tile.
+    # Include narrow high ranges as well as uniformly rugged regions.
+    cells = land_cells()
+    rugged = []
+    out = OUT / 'ridges'
+    out.mkdir(exist_ok=True)
+    for cell in cells:
+        path = OUT / 'elevation' / f'{cell}.webp'
+        z = np.asarray(Image.open(path).convert('L'), np.int16)[4:-4, 4:-4]
+        steep = max(np.mean(np.abs(np.diff(z, axis=axis)) >= 6) for axis in (0, 1))
+        if steep > 0.10 or (z.max() >= 114 and steep >= 0.035):
+            rugged.append(cell)
+
+    for cell in rugged:
+        row, col = divmod(cell, 36)
+        y, x = row * 2400 - 16, col * 2400 - 16
+        # Clamp the polar gutter to the last available latitude.
+        south, north = max(y, 0), min(y + 2431, 43199)
+        assert 0 <= x <= 86400 - 2432
+        url = ETOPO_DATASET.removesuffix('.html') + f'.nc?z%5B{south}:1:{north}%5D%5B{x}:1:{x+2431}%5D'
+        with netcdf_file(fetch(url, f'etopo-ridge-{cell}.nc'), mmap=False) as nc:
+            raw = nc.variables['z'][:][::-1]
+            if raw.shape[0] < 2432:
+                raw = np.pad(raw, ((y + 2431 - north, south - y), (0, 0)), mode='edge')
+            # Average all four native 15 arc second samples before quantizing.
+            mean = np.maximum(raw, 0).reshape(1216, 2, 1216, 2).mean(axis=(1, 3))
+            tile = Image.fromarray(np.rint(np.clip(mean / 35, 0, 255)).astype(np.uint8))
+            tile.save(out / f'{cell}.webp', 'WEBP', lossless=True, method=4)
+    for old in out.glob('*.webp'):
+        if int(old.stem) not in rugged:
+            old.unlink()
+    (NIGHT_TILES_MODULE.parent / 'ruggedTiles.ts').write_text(
+        '// Generated by scripts/build-textures.py ridges. Same grid as dayTiles.ts.\n'
+        f'export const RUGGED_CELLS = new Set({rugged});\n'
+    )
+    files.append(record_dir(out, kind='earth-ridges', degrees=10, width=1216, gutter=8, metresPerStep=35,
+                            source=ETOPO_PAGE, url=ETOPO_DATASET, credit=ETOPO_CREDIT, license='Public domain (NOAA)'))
+
+
+def build_day_detail(files):
+    """Full-scale monthly Blue Marble cells. Skip open ocean using the shared water mask."""
+    cells = land_cells()
+    for month in range(1, 13):
+        url = BMNG_URL.format(month_name=calendar.month_name[month].lower(), month=month)
+        source = Image.open(fetch(url, f'bmng-base-2004{month:02d}-21600.jpg'))
+        source.load()
+        out = OUT / f'blue-marble-{month:02d}'
+        out.mkdir(exist_ok=True)
+        for old in out.glob('*.webp'):
+            old.unlink()
+
+        def write(cell):
+            row, col = divmod(cell, 36)
+            x, y = col * 600, (17-row) * 600
+            tile = source.crop((x-4, y-4, x+604, y+604))
+            if col == 0:
+                tile.paste(source.crop((21596, y-4, 21600, y+604)), (0, 0))
+            if col == 35:
+                tile.paste(source.crop((0, y-4, 4, y+604)), (604, 0))
+            if row in (0, 17):
+                edge = 4 if row == 17 else 603
+                tile.paste(tile.crop((0, edge, 608, edge+1)).resize((608, 4)), (0, 0 if row == 17 else 604))
+            tile.save(out / f'{cell}.webp', 'WEBP', quality=88, method=4)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(write, cells))
+        source.close()
+        files.append(record_dir(out, kind='earth-day-detail', month=month, degrees=10, width=608, gutter=4,
+                                source=BMNG_PAGE, url=url, credit=BMNG_CREDIT, license=NASA_LICENSE))
+        print(out, file=sys.stderr)
+    (NIGHT_TILES_MODULE.parent / 'dayTiles.ts').write_text(
+        '// Generated by scripts/build-textures.py. Rows run south to north.\n'
+        f'export const DAY_TILE_CELLS = new Set({cells});\n'
+    )
+
+
+def write_fine_tiles(atlas, out, cells, **options):
+    """Eight neighbour pixels on each side, wrapping longitude across panel boundaries."""
+    def write(cell):
+        row, col = divmod(cell, 72)
+        x, y = col * 1200, (35-row) * 1200
+        rows = np.clip(np.arange(y-8, y+1208), 0, 43199)
+        cols = np.arange(x-8, x+1208) % 86400
+        tile = Image.fromarray(atlas[np.ix_(rows, cols)])
+        tile.save(out / f'{cell}.webp', 'WEBP', **options)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(write, cells))
+    for old in out.glob('*.webp'):
+        if int(old.stem) not in cells:
+            old.unlink()
+
+
+GHSL_NAME = 'GHS_BUILT_S_E2015_GLOBE_R2023A_4326_30ss'
+GHSL_URL = (f'https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/GHSL/GHS_BUILT_S_GLOBE_R2023A/'
+            f'{GHSL_NAME}/V1-0/{GHSL_NAME}_V1_0.zip')
+GHSL_CREDIT = ('European Commission, Joint Research Centre, GHS-BUILT-S R2023A (2015), '
+               '© European Union, 1995-2026. Resampled to modulate bright city lights. '
+               'CC BY 4.0 https://creativecommons.org/licenses/by/4.0/')
+
+
+def shape_urban_lights(atlas, cells):
+    """Estimate variation where Black Marble clips. Never introduce light into dark pixels."""
+    import io
+    import zipfile
+    from scipy.ndimage import map_coordinates, uniform_filter
+
+    path = fetch(GHSL_URL, 'ghsl-2015.zip')
+    with zipfile.ZipFile(path) as archive:
+        with Image.open(io.BytesIO(archive.read(f'{GHSL_NAME}_V1_0.tif'))) as src:
+            west, north = src.tag_v2[33922][3:5]
+            dx, dy = src.tag_v2[33550][:2]
+            built = np.asarray(src)
+    # A broad neighbourhood distinguishes urban light from isolated sources
+    # such as offshore platforms and gas flares, which have no built-up proxy.
+    neighbourhood = uniform_filter(np.minimum(built, 600000), 15, output=np.float32)
+    # The GeoTIFF records square metres of buildings per angular cell.
+    # Interpolate only at bright pixels, correcting ground area by latitude.
+    def apply(cell):
+        row, col = divmod(cell, 72)
+        x, y = col * 1200, (35-row) * 1200
+        tile = atlas[y:y+1200, x:x+1200]
+        j, i = np.nonzero(tile > 12)
+        if not len(i):
+            return
+        lon = (x + i + 0.5) / 240 - 180
+        lat = 90 - (y + j + 0.5) / 240
+        coords = [(north - lat) / dy - 0.5, (lon - west) / dx - 0.5]
+        area = map_coordinates(built, coords, order=1, output=np.float32)
+        area[(area < 0) | (area > 1e6)] = 0
+        density = np.clip(area / (860000 * np.cos(np.radians(lat))), 0, 0.65)
+        # Local daytime contrast separates waterways, parks and developed blocks.
+        # Only use it within established settlements. Eight-pixel gutters keep
+        # the filter footprint inside the tile at every boundary.
+        texture = OUT / 'blue-marble-fine' / f'{cell}.webp'
+        detail = 0
+        if texture.exists():
+            with Image.open(texture) as image:
+                day = np.asarray(image.convert('L'), dtype=np.float32)
+            local = uniform_filter(day, 13)[j+8, i+8]
+            detail = np.clip((day[j+8, i+8] - local) / np.maximum(local, 38), -0.48, 0.48)
+        light = tile[j, i].astype(np.float32)
+        nearby = map_coordinates(neighbourhood, coords, order=1)
+        weight = np.clip(nearby / (42000 * np.cos(np.radians(lat))), 0, 1)
+        weight *= weight * (3 - 2 * weight)
+        developed = np.sqrt(density / 0.65)
+        response = np.clip(0.14 + 0.90 * developed + 0.95 * detail * developed, 0.09, 1)
+        # Keep the transfer monotone even at the darkest inferred shoreline.
+        tile[j, i] = np.rint(12 + (light - 12) * (1 + weight * (response - 1))).astype(np.uint8)
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        list(pool.map(apply, cells))
+
+
+def build_night_fine(files):
+    """NASA's lights-only 2016 GeoTIFFs at 15 arc seconds, with no moonlit background."""
+    import tempfile
+    CACHE.mkdir(parents=True, exist_ok=True)
+    if not (OUT / 'blue-marble-fine').is_dir():
+        sys.exit('Build fine-detail before night-fine')
+    out = OUT / 'black-marble-fine'
+    out.mkdir(exist_ok=True)
+    urls = []
+    with tempfile.TemporaryFile(dir=CACHE) as scratch:
+        atlas = np.memmap(scratch, mode='w+', dtype=np.uint8, shape=(43200, 86400))
+        for y in range(2):
+            for x, letter in enumerate('ABCD'):
+                panel = f'{letter}{y+1}'
+                url = ('https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/'
+                       f'144000/144897/BlackMarble_2016_{panel}_geo_gray.tif')
+                urls.append(url)
+                with Image.open(fetch(url, f'black-{panel}.tif')) as source:
+                    atlas[y*21600:(y+1)*21600, x*21600:(x+1)*21600] = np.asarray(source.convert('L'))
+        cells = [row*72 + col for row in range(36) for col in range(72)
+                 if atlas[(35-row)*1200:(36-row)*1200, col*1200:(col+1)*1200].any()]
+        shape_urban_lights(atlas, cells)
+        write_fine_tiles(atlas, out, cells, lossless=True, quality=80, method=3)
+        del atlas
+    files.append(record_dir(out, kind='earth-night-fine', degrees=5, width=1216, gutter=8,
+                            source='https://science.nasa.gov/earth/earth-observatory/earth-at-night/maps/',
+                            urls=urls + [GHSL_URL, BMNG_PAGE], credit=NIGHT['credit'] + '. ' + BMNG_CREDIT + '. ' + GHSL_CREDIT,
+                            license='NASA public domain and EU CC BY 4.0'))
+    (NIGHT_TILES_MODULE.parent / 'fineLights.ts').write_text(
+        '// Generated by scripts/build-textures.py. Rows run south to north.\n'
+        f'export const FINE_LIGHT_CELLS = new Set({cells});\n'
+    )
+
+
+def build_fine_detail(files):
+    """Blue Marble summer luminance at 15 arc seconds. The shader takes only local contrast."""
+    water = Image.open(OUT / 'earth-water-8192.webp').convert('L')
+    out = OUT / 'blue-marble-fine'
+    out.mkdir(exist_ok=True)
+    cells = []
+    for row in range(36):
+        for col in range(72):
+            box = (col * 8192 // 72, (35-row) * 4096 // 36, (col+1) * 8192 // 72, (36-row) * 4096 // 36)
+            if water.crop(box).getextrema()[0] < 128:
+                cells.append(row * 72 + col)
+    # One channel fits in a disk-backed array and allows gutters across NASA panel boundaries.
+    import tempfile
+    CACHE.mkdir(parents=True, exist_ok=True)
+    urls = []
+    with tempfile.TemporaryFile(dir=CACHE) as scratch:
+        atlas = np.memmap(scratch, mode='w+', dtype=np.uint8, shape=(43200, 86400))
+        for y, month in enumerate((7, 1)):
+            for x, letter in enumerate('ABCD'):
+                panel = f'{letter}{y+1}'
+                url = BMNG_URL.format(month_name=calendar.month_name[month].lower(), month=month)
+                url = url.replace('21600x10800', f'21600x21600.{panel}')
+                urls.append(url)
+                with Image.open(fetch(url, f'bmng-{month:02d}-{panel}.jpg')) as source:
+                    source.draft('L', source.size)
+                    atlas[y*21600:(y+1)*21600, x*21600:(x+1)*21600] = np.asarray(source)
+
+        write_fine_tiles(atlas, out, cells, quality=84, method=4)
+        del atlas
+    files.append(record_dir(out, kind='earth-fine-detail', degrees=5, width=1216, gutter=8,
+                            source=BMNG_PAGE, urls=urls, credit=BMNG_CREDIT, license=NASA_LICENSE))
+    (NIGHT_TILES_MODULE.parent / 'fineTiles.ts').write_text(
+        '// Generated by scripts/build-textures.py. Rows run south to north.\n'
+        f'export const FINE_TILE_CELLS = new Set({cells});\n'
+    )
 
 
 def build_night(files):
@@ -357,6 +709,26 @@ def build_night_detail(files):
     )
 
 
+def build_night_atlas(files):
+    """Reduce each existing 600-pixel Black Marble cell to 100 pixels, excluding gutters."""
+    atlas = Image.new('L', (7200, 3600))
+    tiles = OUT / 'earth-night-detail-standard'
+    if not tiles.is_dir():
+        sys.exit('Build night-detail before night-atlas')
+    g = NIGHT_DETAIL_GUTTER
+    for row in range(36):
+        for col in range(72):
+            tile = tiles / tile_name(row, col)
+            if tile.exists():
+                with Image.open(tile) as image:
+                    cell = image.convert('L').crop((g, g, g + 600, g + 600))
+                    atlas.paste(cell.resize((100, 100), Image.Resampling.BOX), (100 * col, 100 * (35 - row)))
+    out = OUT / 'earth-night-7200.webp'
+    atlas.save(out, 'WEBP', lossless=True, method=6)
+    files.append(record(out, kind='earth-night', width=7200, height=3600,
+                        source=NIGHT['page'], url=NIGHT['url'], credit=NIGHT['credit'], license=NASA_LICENSE))
+
+
 def carry_forward():
     """Copy the fonts and their licenses from the newest older version directory, if this one lacks them."""
     older = sorted(p for p in ASSETS.iterdir() if p.is_dir() and p.name < VERSION)
@@ -371,8 +743,17 @@ BUILDERS = {
     'day': build_day,
     'night': build_night,
     'night-detail': build_night_detail,
+    'night-atlas': build_night_atlas,
     'water': build_water_masks,
+    'day-detail': build_day_detail,
+    'fine-detail': build_fine_detail,
+    'night-fine': build_night_fine,
     'relief': build_relief,
+    'height': build_height,
+    'ocean': build_ocean,
+    'coast': build_coast,
+    'elevation': build_elevation,
+    'ridges': build_ridges,
 }
 
 

@@ -1,3 +1,5 @@
+import { planDayDetail, planFineSurface } from '../../shared/timeline/dayDetail';
+import { DayDetail } from '../render/dayDetail';
 import { ThreeCanvas } from '@remotion/three';
 import * as THREE from 'three';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -24,6 +26,8 @@ export interface JourneyProps extends Record<string, unknown> {
   /** True during export so the canvas can be captured. */
   capture?: boolean;
   onContextLost?: () => void;
+  stride?: number;
+  onDraw?: () => void;
   onFrame?: (s: SceneStats) => void;
 }
 
@@ -34,7 +38,7 @@ const SKY = '#02040a';
  * The one composition shared by playback (Remotion Player) and local export
  * (@remotion/web-renderer). Only the tier's settings, samples, and pixel ratio differ between them.
  */
-export function JourneyComposition({ scene, settings, samples = 1, dpr = 1, capture = false, onContextLost, onFrame }: JourneyProps) {
+export function JourneyComposition({ scene, settings, samples = 1, dpr = 1, capture = false, onContextLost, stride = 1, onDraw, onFrame }: JourneyProps) {
   const quality = settings.textures;
   const { width, height } = useVideoConfig();
   const timeline = useMemo(() => buildTimeline(scene), [scene]);
@@ -77,6 +81,49 @@ export function JourneyComposition({ scene, settings, samples = 1, dpr = 1, capt
       continueRender(handle);
     };
   }, [scene, delayRender, continueRender]);
+
+  // The global map can draw immediately during playback. Capture waits for all
+  // workers, including any failed cells, so imagery never changes during export.
+  const dayPlan = useMemo(() => planDayDetail(timeline, quality === 'low' ? 8 : 20), [timeline, quality]);
+  // One 608² RGBA layer costs exactly one 1216² single-channel layer.
+  // On dark phone journeys, reuse the unused monthly slots for city detail.
+  const fineCap = quality === 'standard' ? 16 : dayPlan.length === 0 ? 13 : 5;
+  const finePlan = useMemo(() => planFineSurface(timeline, fineCap), [timeline, fineCap]);
+  const [surface, setSurface] = useState<{ atlas: DayDetail; version: number }>();
+  useEffect(() => {
+    const atlas = new DayDetail(dayPlan, month, finePlan, quality === 'low' ? 2 : 5);
+    const controller = new AbortController();
+    const handle = capture ? delayRender('Loading satellite imagery') : null;
+    let waiting = handle !== null;
+    const release = () => {
+      if (waiting && handle !== null) continueRender(handle);
+      waiting = false;
+    };
+    let version = 0;
+    const publish = () => setSurface({ atlas, version: ++version });
+    publish();
+    // Leave time for the remaining capture setup inside Remotion's frame deadline.
+    const timeout = window.setTimeout(() => controller.abort(), 12000);
+    let active = true;
+    atlas.load(controller.signal, () => {
+      if (!capture) publish();
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) console.warn('Satellite imagery unavailable', error);
+    }).finally(() => {
+      window.clearTimeout(timeout);
+      if (active) {
+        publish();
+        release();
+      }
+    });
+    return () => {
+      active = false;
+      window.clearTimeout(timeout);
+      controller.abort();
+      release();
+      atlas.dispose();
+    };
+  }, [dayPlan, finePlan, month, quality, capture, delayRender, continueRender]);
 
   // Full-resolution city lights near the airports, in the order the camera reaches them. Export waits for all of
   // them; playback starts once the first frame's are in, and the rest arrive while it plays.
@@ -155,11 +202,14 @@ export function JourneyComposition({ scene, settings, samples = 1, dpr = 1, capt
           <SceneSettingsProvider value={settings}>
             <LinearDisplay background={SKY} samples={samples}>
               <JourneyScene
+                stride={stride}
+                onDraw={onDraw}
                 timeline={timeline}
                 textures={textures}
                 clouds={clouds}
                 detail={detail.textures}
-                detailVersion={detail.version}
+                surface={surface?.atlas.plan === dayPlan && surface.atlas.month === textures.month ? surface.atlas : undefined}
+                detailVersion={detail.version + (surface?.version ?? 0)}
                 segments={settings.segments}
                 aspect={width / height}
                 onFrame={onFrame}

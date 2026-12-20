@@ -1,6 +1,6 @@
 /**
  * Browser check: compare decoded frames of an exported video with the live preview
- * at the same frame numbers. Run in a watch or draft page opened with ?debug (dpr 1, readable
+ * at the same timestamps. Run in a watch or draft page opened with ?debug (dpr 1, readable
  * canvas, one sample unless ?samples=N, laptop tier unless ?tier=…), after an export finished,
  * with the page's WebMCP tools captured in window.__tools (control_playback seeks).
  * Compare at the same tier and samples as the export: ?debug pins both.
@@ -11,6 +11,7 @@
 async function compareFrames(frames) {
   const link = document.querySelector('a[download]');
   if (!link) throw new Error('Export a video first.');
+  const fps = (await window.__tools.get_scene.execute({})).page?.export?.fps ?? 30;
   const video = document.createElement('video');
   video.muted = true;
   video.src = link.href;
@@ -20,7 +21,8 @@ async function compareFrames(frames) {
   const a = mk(), b = mk();
   const results = [];
   for (const f of frames) {
-    video.currentTime = (f + 0.5) / 30;
+    // Input indices refer to the 30 fps debug preview.
+    video.currentTime = f / 30 + 0.5 / fps;
     await new Promise((r) => { video.onseeked = r; });
     a.drawImage(video, 0, 0, W, H);
     await window.__tools.control_playback.execute({ seconds: f / 30, playing: false });

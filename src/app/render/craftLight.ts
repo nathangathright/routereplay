@@ -22,7 +22,7 @@ import type * as THREE from 'three';
 import { type Vec3, cross, dot, normalize, smoothstep } from '../../shared/geo/vec';
 import { CLOUD_GRID } from '../../shared/weather/gfs';
 import { AIR_SPREAD, H_R, type RGB, SUN_ABOVE_AIR, airAboveAlbedo, clearSkyLight, columnToLight, extinction, lightThroughAir, verticalTransmittance } from './airLight';
-import { submersion, veilStrength } from './cloudCrossing';
+import { cloudVisibility, submersion, veilStrength } from './cloudCrossing';
 import type { SkyLights } from './lighting';
 
 const DEG = Math.PI / 180;
@@ -207,6 +207,16 @@ export function cirrusCoverAt(frame: CloudsBelow['frame'], n: Vec3): number {
   return (field(frame.a, -frame.ageA) * (1 - frame.blend) + field(frame.b, frame.ageB) * frame.blend) * frame.presence;
 }
 
+/** Approximate the sunlit fraction covered by either layer for exposure.
+ * Thin ice transmits most of the light from the deck or ground below. */
+export function meterCloudCover(frame: CloudsBelow['frame'] | null) {
+  if (!frame) return null;
+  return (n: Vec3) => {
+    const deck = cloudCoverAt(frame, n);
+    return deck + (1 - deck) * 0.32 * cirrusCoverAt(frame, n);
+  };
+}
+
 export interface CraftLightInput {
   /** Unit vector of the ground under the craft. */
   ground: Vec3;
@@ -240,6 +250,9 @@ function deckReturn(radius: number): RGB {
 export function craftLight({ ground, altitude, lights, eye, screenUp, albedo = null, clouds = null }: CraftLightInput): CraftLight {
   const up = normalize(ground);
   const sunDir = lights.sun;
+  const sunHeight = dot(up, sunDir);
+  const visibility = cloudVisibility(sunHeight);
+  if (visibility === 0) clouds = null;
   const moonDir = lights.moon;
   const r = 1 + altitude * AIR_HEIGHT;
   const at: Vec3 = [up[0] * r, up[1] * r, up[2] * r];
@@ -254,7 +267,7 @@ export function craftLight({ ground, altitude, lights, eye, screenUp, albedo = n
     const ps = h * dot(up, s);
     const t = -ps + Math.sqrt(Math.max(0, ps * ps - h * h + clouds.top * clouds.top));
     const crossing = normalize([up[0] * h + s[0] * t, up[1] * h + s[1] * t, up[2] * h + s[2] * t]);
-    return 1 - DECK_DIRECT_LOSS * under * cloudWaterAt(clouds.frame, crossing);
+    return 1 - DECK_DIRECT_LOSS * under * visibility * cloudWaterAt(clouds.frame, crossing);
   };
   const sunKept = throughDeck(sunDir);
   const moonKept = throughDeck(moonDir);
@@ -267,7 +280,6 @@ export function craftLight({ ground, altitude, lights, eye, screenUp, albedo = n
 
   // Skylight at the Sun's elevation, on the ground below: a plane at cruise has little air above it, and in this
   // scene's stretched heights its shaded paint would go almost black.
-  const sunHeight = dot(up, sunDir);
   const single = scale3(clearSkyLight(Math.asin(Math.max(-1, Math.min(1, sunHeight)))), SKY_GAIN);
   const clearSky = mix3([luminance(single), luminance(single), luminance(single)], single, SKY_SATURATION);
 
@@ -275,7 +287,7 @@ export function craftLight({ ground, altitude, lights, eye, screenUp, albedo = n
   // its top; one under it sees the ground (below).
   // A craft above the high layer sees it too, over the deck; it reflects like the deck per unit of opacity.
   const overCirrus = clouds?.cirrus ? smoothstep(clouds.cirrus - 0.0004, clouds.cirrus + 0.0004, 1 + altitude) : 0;
-  const deckCover = clouds ? cloudCoverAt(clouds.frame, up) : 0;
+  const deckCover = clouds ? visibility * cloudCoverAt(clouds.frame, up) : 0;
   const overhead = under * deckCover;
   // Under the deck its grey base takes the clear sky's place, at the sky's own luminance, and passes on diffusely the
   // share of the direct light it took away that it doesn't reflect (1 − CLOUD_ALBEDO).
@@ -283,7 +295,7 @@ export function craftLight({ ground, altitude, lights, eye, screenUp, albedo = n
   const passed = (level(clearSun, sunDir) * (1 - sunKept) + level(clearMoon, moonDir) * (1 - moonKept)) * (1 - CLOUD_ALBEDO);
   const base = luminance(clearSky) * overhead + passed;
   const sky = overhead > 0 || passed > 0 ? add3(scale3(clearSky, 1 - overhead), [base, base, base]) : clearSky;
-  const highCover = clouds && overCirrus > 0 ? cirrusCoverAt(clouds.frame, up) * overCirrus : 0;
+  const highCover = clouds && overCirrus > 0 ? visibility * cirrusCoverAt(clouds.frame, up) * overCirrus : 0;
   const cover = 1 - (1 - deckCover) * (1 - highCover);
   const colour = albedo?.(up) ?? DEFAULT_ALBEDO;
   const direct = (s: Vec3, light: RGB) => scale3(light, Math.max(0, dot(up, s)));

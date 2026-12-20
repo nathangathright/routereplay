@@ -1,5 +1,6 @@
 import { Player, type PlayerRef } from '@remotion/player';
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { DrawWindow, displayedTick, playbackScale, seekTick } from '../playback';
 import { RENDER_SIZES } from '../../shared/scene/constants';
 import type { NormalizedSceneV1 } from '../../shared/scene/types';
 import { buildTimeline } from '../../shared/timeline/evaluate';
@@ -22,6 +23,7 @@ export interface JourneyPlayerHandle {
   whenRendered(scene: NormalizedSceneV1, timeoutMs?: number): Promise<boolean>;
   /** The hardware tier playback is drawing at now. */
   tier(): Tier;
+  targetFps(): number;
 }
 
 export { webglAvailable } from '../device';
@@ -74,6 +76,30 @@ export const JourneyPlayer = forwardRef<JourneyPlayerHandle, Props>(function Jou
   const currentTier = useRef(tier);
   currentTier.current = tier;
   const timeline = useMemo(() => buildTimeline(scene), [scene]);
+  const scale = playbackScale(timeline.fps, decision.tier, decision.pinned);
+  const clockFps = timeline.fps * scale;
+  const clockFrames = timeline.durationInFrames * scale;
+  const [slow, setSlow] = useState(false);
+  const stride = slow || tier === 'phone' ? scale : 1;
+  const drawWindow = useMemo(() => new DrawWindow(), [scene, tier, stride, qualityMode]);
+  const onDraw = useCallback(() => {
+    if (!playerRef.current?.isPlaying() || document.hidden) {
+      drawWindow.reset();
+      return;
+    }
+    const fps = drawWindow.sample(performance.now());
+    if (fps === null) return;
+    if (scale === 2 && stride === 1) {
+      if (fps < 52) setSlow(true);
+      return;
+    }
+    const next = stepDown(tier);
+    if (fps < 20 && next && qualityMode === 'auto' && !decision.pinned) {
+      setAutoTier(next);
+      rememberStepDown(tier, next);
+      onQualityDowngrade?.();
+    }
+  }, [drawWindow, scale, stride, tier, qualityMode, decision.pinned, onQualityDowngrade]);
   // Boxed players show the default 16:9 frame; a filling player takes the shape of its parent.
   const size = fill ? fillSize : RENDER_SIZES['16:9'];
   const renderedScene = useRef<NormalizedSceneV1 | null>(null);
@@ -100,42 +126,22 @@ export const JourneyPlayer = forwardRef<JourneyPlayerHandle, Props>(function Jou
   // ?samples=N draws each frame N times, jittered and averaged, as an export does (for comparisons).
   const samples = decision.samples ?? 1;
   const inputProps: JourneyProps = useMemo(
-    () => ({ scene, settings, samples, dpr, capture: debugCapture, onContextLost, onFrame: handleFrame }),
-    [scene, settings, samples, dpr, debugCapture, onContextLost, handleFrame],
+    () => ({ scene, settings, samples, dpr, capture: debugCapture, stride, onDraw, onContextLost, onFrame: handleFrame }),
+    [scene, settings, samples, dpr, debugCapture, stride, onDraw, onContextLost, handleFrame],
   );
 
-  // Fallback: if playback runs well below real time, step down a tier (desktop, laptop, phone), and remember it for
-  // the next visit. Timing is unaffected; only fidelity drops.
   useEffect(() => {
     const p = playerRef.current;
-    const next = stepDown(autoTier);
-    if (!p || qualityMode !== 'auto' || decision.pinned || !next) return;
-    let frames = 0;
-    let start = 0;
-    const onUpdate = () => {
-      if (!p.isPlaying()) {
-        frames = 0;
-        start = 0;
-        return;
-      }
-      const now = performance.now();
-      if (start === 0) start = now;
-      frames++;
-      const elapsed = now - start;
-      if (elapsed > 3000) {
-        const fps = (frames * 1000) / elapsed;
-        if (fps < 20) {
-          setAutoTier(next);
-          rememberStepDown(autoTier, next);
-          onQualityDowngrade?.();
-        }
-        frames = 0;
-        start = now;
-      }
+    const reset = () => drawWindow.reset();
+    p?.addEventListener('pause', reset);
+    p?.addEventListener('seeked', reset);
+    document.addEventListener('visibilitychange', reset);
+    return () => {
+      p?.removeEventListener('pause', reset);
+      p?.removeEventListener('seeked', reset);
+      document.removeEventListener('visibilitychange', reset);
     };
-    p.addEventListener('frameupdate', onUpdate);
-    return () => p.removeEventListener('frameupdate', onUpdate);
-  }, [qualityMode, autoTier, decision.pinned, onQualityDowngrade, size !== null]);
+  }, [drawWindow, size !== null]);
 
   // Report play and pause so custom controls can follow along.
   useEffect(() => {
@@ -157,7 +163,7 @@ export const JourneyPlayer = forwardRef<JourneyPlayerHandle, Props>(function Jou
     () => ({
       seekSeconds(seconds: number, pause = true) {
         const p = playerRef.current;
-        const frame = Math.max(0, Math.min(timeline.durationInFrames - 1, Math.round(seconds * timeline.fps)));
+        const frame = seekTick(seconds, clockFps, clockFrames, stride);
         if (p) {
           if (pause) p.pause();
           p.seekTo(frame);
@@ -171,12 +177,12 @@ export const JourneyPlayer = forwardRef<JourneyPlayerHandle, Props>(function Jou
         if (!p) return;
         if (seconds !== undefined) {
           if (playing !== true) p.pause();
-          p.seekTo(Math.max(0, Math.min(timeline.durationInFrames - 1, Math.round(seconds * timeline.fps))));
+          p.seekTo(seekTick(seconds, clockFps, clockFrames, stride));
         }
         if (playing === true) p.play();
         else if (playing === false) p.pause();
       },
-      currentSeconds: () => (playerRef.current?.getCurrentFrame() ?? 0) / timeline.fps,
+      currentSeconds: () => displayedTick(playerRef.current?.getCurrentFrame() ?? 0, stride) / clockFps,
       isPlaying: () => playerRef.current?.isPlaying() ?? false,
       whenRendered(target, timeoutMs = 15000) {
         if (renderedScene.current === target) return Promise.resolve(true);
@@ -190,8 +196,9 @@ export const JourneyPlayer = forwardRef<JourneyPlayerHandle, Props>(function Jou
         });
       },
       tier: () => currentTier.current,
+      targetFps: () => clockFps / stride,
     }),
-    [timeline],
+    [clockFrames, clockFps, stride],
   );
 
   return (
@@ -201,8 +208,8 @@ export const JourneyPlayer = forwardRef<JourneyPlayerHandle, Props>(function Jou
           ref={playerRef}
           component={JourneyComposition as unknown as React.ComponentType<Record<string, unknown>>}
           inputProps={inputProps}
-          durationInFrames={timeline.durationInFrames}
-          fps={timeline.fps}
+          durationInFrames={clockFrames}
+          fps={clockFps}
           compositionWidth={size.width}
           compositionHeight={size.height}
           style={fill ? { width: '100%', height: '100%', display: 'block' } : { width: '100%', aspectRatio: `${size.width} / ${size.height}`, display: 'block' }}

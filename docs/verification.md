@@ -368,3 +368,123 @@ November 15, 2026 ([decisions.md](decisions.md#hardware-tiers-and-cleaner-export
 - **Cloudflare dashboard usage notifications.** The plan asks for usage visibility, which `npm run usage` and Cloudflare analytics provide. Push alerts need dashboard access, because the wrangler token gets "Authentication error" from the alerting API.
 - **ChatGPT desktop WebMCP.** The plan asks for one WebMCP walkthrough with a compatible agent; it passed in Chrome's native WebMCP. Supporting ChatGPT's built-in browser would need its own run in that client.
 - **Firefox.** Not named in the plan. Its automation did not start in this environment, and Firefox was later no longer installed on this Mac. Open `/w/<id>?measure` in Firefox elsewhere to record it; Remotion lists Firefox 130+ as supported.
+
+## Renderer 2.8.0 visual checks
+
+The local production build passed `npm run build` and all 495 tests. A local copy of `scripts/browser/tier-compare.mjs` used shorter seek waits and saved the MP4s for review. Desktop Chrome ran both quality tiers. Physical phones remain untested.
+
+For each journey, eight frames at seconds 2 through 9 passed the existing thresholds. The table gives the lowest PSNR across those frames. The phone comparison averages 8×8 blocks. The decoded export comparison uses the full laptop preview resolution. Mean luminance stayed within 0.61% across tiers.
+
+| Journey | Phone vs laptop | H.264 vs preview | Download |
+| --- | ---: | ---: | ---: |
+| JFK to BOS at night | 30.3 dB | 41.8 dB | 18.3 MiB |
+| LHR to FRA at low sun | 39.1 dB | 43.4 dB | 20.4 MiB |
+| LHR to JNB with globe view | 39.1 dB | 43.1 dB | 20.2 MiB |
+
+Each clip contains 309 frames at 1280×720 and 30 fps. The encoder targets 16.6 Mbps at this size and caps the requested bitrate at 24 Mbps for larger frames. Actual output varies by encoder and scene.
+
+Matched views covered ocean glint, Himalayan relief, the Bahamas shelf and northeastern US city lights. A separate portrait check exercised the direct-to-canvas fallback and multisample rendering.
+
+### Adaptive satellite imagery
+
+The production build and 498 tests passed with all twelve monthly tile sets. Matched close views over the Alps, Himalayas, Nile delta and California showed more detail. The distant view at two Earth radii was pixel-identical with the layer on and off.
+
+Chrome loaded 19 cells (1,159 KiB) on the laptop tier and 8 (501 KiB) on the phone tier for London to Amsterdam. Singapore to Hong Kong loaded 20 (628 KiB) and 8 (270 KiB) respectively. These are sums of the selected WebP files before HTTP caching. Minimum export PSNR across the eight sampled frames was 44.9 dB and 46.2 dB respectively. Forcing a 404 for November cell 485 in preview and capture left that cell on the global map and the London export still passed at 44.9 dB. These runs used desktop Chrome with tier overrides.
+
+### Fine satellite layer
+
+The build and all 499 tests passed. In desktop Chrome, Cairo to Luxor used 1,133 KiB of fine tiles at standard quality and 282 KiB on the phone tier. London to Amsterdam used 1,533 and 607 KiB respectively. These figures exclude monthly imagery. Both tier comparisons passed. Across eight decoded frames per 720p export, minimum PSNR against laptop playback was 46.4 dB for Cairo and 44.8 dB for London.
+
+Controlled 3840×2160 renders with identical light and camera showed additional detail in the Alps, Himalayas, Nile delta and California. The distant globe at two Earth radii was pixel-identical with the fine layer enabled and disabled. The 4K check used still renders, and phone quality was tested via a tier override.
+
+### Fine night lights
+
+The production build and 501 tests passed. Matched 4K close views covered New York, Tokyo, Cairo and London. The distant New York globe remained pixel-identical when toggling fine lights. The New York to Boston flight selected 16 additional light tiles (1,744 KiB) at standard quality and five (822 KiB) at low quality. Across eight frames per 720p export, minimum PSNR was 43.5 dB for New York to Boston and 44.1 dB for London to Frankfurt at low sun. Phone and laptop preview tiers passed the comparison in desktop Chrome. Physical mobile hardware remains untested.
+
+### Urban light contrast
+
+All 502 tests and the production build passed. A pixel-by-pixel comparison of all 1,620 processed tiles against the preceding grayscale tiles found no changes in which pixels were lit. In a 90 × 80 texel sample around 40.73°N, 74°W, 81.2% of the source values were at 255. After processing, 3.0% were at 255. The added variation is inferred from settlement and daytime data.
+
+Matched 4K stills covered New York, Tokyo, Cairo and London. The distant globe was unchanged. Minimum preview-to-export PSNR was 43.2 dB for New York to Boston and 43.6 dB for London to Frankfurt across eight frames each. The same New York flight selected 2,020 KiB of fine light tiles on standard and 977 KiB on low. Both quality tiers ran in desktop Chrome.
+
+### Clear nights
+
+The production build and 503 tests passed. Night frames over New York, London and Tokyo matched cloud-free controls pixel for pixel with wind retained. Daylight changed by at most one level per 8-bit channel. Twilight frames showed the gradual fade.
+
+Across eight frames per 720p export, minimum preview-to-video PSNR was 41.6 dB for New York to Boston and 42.4 dB for London to Frankfurt. The initial phone tier exceeded the 3% brightness tolerance on one night frame. After reallocating unused daytime slots, the night rerun passed with a maximum 0.52% brightness difference and a minimum 43 dB PSNR at one-eighth scale. All eight laptop frames were byte-identical to the export run's previews. Fine light downloads on the phone tier grew from 977 to 1,996 KiB for this route. Both tiers ran in desktop Chrome.
+
+### Ocean colour and coastal bathymetry
+
+The production build and 504 tests passed. Matched frames covered the Bahamas, Mediterranean, North Sea, South China Sea, North Atlantic, Great Lakes, a night view and a distant globe. In desktop Chrome, laptop and simulated phone tiers passed the cross-tier checks. Across eight frames per 720p export, minimum preview-to-video PSNR was 48.9 dB on Miami–Nassau with clouds, 48.4 dB on the same route with weather omitted and 44.8 dB on London–Amsterdam with clouds.
+
+### Seasonal water and shallow banks
+
+All 505 tests and the production build passed. Both coastal textures preserved every input terrain code above sea level. Matched frames covered 13 views including the Bahamas, North Sea, Red Sea, Great Barrier Reef, Yangtze plume and Great Lakes. Across eight frames per 720p export, minimum preview-to-video PSNR was 46.2 dB on clear Miami–Nassau and 44.2 dB on cloudy London–Amsterdam. Both passed cross-tier checks in desktop Chrome with phone and laptop quality settings.
+
+### Wind-driven ocean reflections
+
+All 505 tests and the production build passed. On a clear equatorial Pacific frame, switching a uniform 18 m/s test wind from east to north rotated the reflected highlight. Returning to east reproduced the first PNG byte for byte. The renderer uses GFS wind aloft as a proxy when available and an isotropic reflection without weather. The sparkle pattern is tied to the globe and fades with pixel footprint.
+
+Both desktop Chrome quality settings passed the cross-tier checks. Minimum preview-to-export PSNR over eight 720p frames was 46.3 dB on clear Miami–Nassau and 45.4 dB on cloudy Singapore–Hong Kong. Between seconds 2 and 9 on Miami–Nassau, the 99.9th percentile of grayscale values in a 480 × 320 reflection crop reduced to 120 × 80 rose from 165 to 200. The largest frame-to-frame change in that crop's mean rose from 0.19 to 0.21 on a 0–255 scale.
+
+### Moving sun glitter and reflected clouds
+
+The build and 505 tests passed. The equatorial Pacific wind rotation check reproduced the starting frame byte for byte after the wind returned east. The clear Miami–Nassau and cloudy Singapore–Hong Kong 720p exports passed the preview checks at 47.7 and 45.4 dB minimum respectively. Desktop Chrome simulated both quality tiers. The Miami–Nassau reflection measurement above rose from 200 to 216 at the 99.9th percentile. The largest change between consecutive crop means was 0.22 grayscale levels, up from 0.21. This measures broad brightness changes and does not rule out local shimmer.
+
+### Adaptive elevation and ridge shadows
+
+The build, type checks and 510 tests passed. The eight-pixel overlaps matched on all 751 neighbouring pairs among 454 elevation tiles. Forced elevation 404s left the global terrain visible on Zurich–Milan. London–Johannesburg covered the full pullback.
+
+Desktop Chrome ran phone and laptop quality settings on clear Zurich–Milan and Kathmandu–Delhi journeys. Both passed the cross-tier checks. Across eight 720p frames per flight, minimum preview-to-export PSNR was 45.0 and 41.1 dB respectively. The previous Kathmandu export reached 39.3 dB. Higher bitrate and filtering subpixel terrain detail raised the minimum, with the two files growing from about 20 and 21 MiB to 27 and 29 MiB.
+
+### Finer mountain elevation and valley shading
+
+The build and 515 tests passed. All 37 neighbouring pairs in the 45-tile ridge layer had byte-identical overlaps. Forcing ridge requests to return 404 preserved the regular elevation layer. At standard quality the additional downloads were approximately 564 KiB on Zurich–Milan and 2.05 MiB on Kathmandu–Delhi.
+
+Both routes passed the phone and laptop quality checks in desktop Chrome. Minimum preview-to-export PSNR across eight 720p frames per route was 45.1 dB on Zurich–Milan and 41.4 dB on Kathmandu–Delhi. These checks measure export fidelity, not physical phone performance.
+
+### Elevation-aware atmosphere and valley haze
+
+Compare matched centre crops at 4K with the same camera, exposure and weather. Look for clearer high ground on the Tibetan Plateau and a slight lift in sheltered Alpine valleys. Check the night side separately. Clear views centred at 46.2° N 8.9° E (23:00 UTC) and 28.3° N 85.2° E (14:00 UTC) on 2 October 2026 matched the previous shader pixel for pixel.
+
+The build and 515 tests passed. Zurich–Milan and Kathmandu–Delhi passed both desktop Chrome quality settings. Minimum preview-to-export PSNR across eight 720p frames per flight was 45.1 and 41.3 dB respectively. The laptop setting measured 15.1 and 14.7 ms/frame in these exports, up from 13.6 and 13.9 in the previous run. These single runs include machine load and do not establish a device performance budget.
+
+### Streamed atmospheric elevation and sunlit valley mist
+
+Compare the same views with the regular elevation and ridge tiles enabled. At 06:48 UTC over the Alps, check for light in the valleys below lit summits and cool shade behind taller ridges. At 10:06 UTC over the Himalayas, check that the plateau retains surface texture. Disabling elevation coverage in the tile index left the global terrain visible. Both night crops above remained pixel-identical. The mist is inferred from surrounding terrain and light, independent of measured fog.
+
+The build and 515 tests passed. Zurich–Milan and Kathmandu–Delhi passed the desktop Chrome phone and laptop settings, with minimum preview-to-export PSNR of 44.9 and 41.2 dB across eight 720p frames per route. Laptop exports measured 14.2 and 14.0 ms/frame respectively.
+
+### Adaptive 60 FPS browser playback
+
+Local production build on Apple M1 Max, headless Chrome with ANGLE Metal. Use a watch page with `?measure`, a 1280 × 720 viewport, and device scale factor 1 or 2. Each value is one six-second playback sample after loading, on the automatic laptop tier. The earlier counter tracked scene updates. The new counter tracks unique journey frames in the Three.js render loop. An independent check counted animation intervals containing WebGL draws to a connected canvas (358 intervals across each new 720p run). Neither measurement verifies physical display presentation.
+
+| Route | Previous 720p FPS | New 720p FPS | New 1440p FPS |
+| --- | ---: | ---: | ---: |
+| Zurich–Milan | 29.8 | 59.6 | 59.6 |
+| Kathmandu–Delhi | 29.8 | 59.7 | 59.7 |
+| London–Johannesburg | 30.0 | 59.5 | — |
+| New York–Boston | 29.8 | 59.7 | — |
+| Singapore–Hong Kong with GFS clouds | — | 59.7 | 59.7 |
+
+Only Singapore–Hong Kong used clouds. Playback speed ranged from 0.99× to 1.00×. Forcing the phone tier on this Mac gave 29.8 FPS. Limiting animation callbacks to alternate refreshes for the first 3.6 seconds on Zurich–Milan triggered a sustained 30 FPS target at laptop quality with 1.00× playback. The 60 FPS trial ends below 52 distinct frames/s over three uninterrupted seconds. A further window below 20 FPS can still lower automatic quality. Pauses, seeks and tab visibility changes reset the measurement. Debug and sample overrides stay on the authored clock.
+
+Both mountain exports retained 309 frames at 30 FPS over 10.3 s. All 16 matched debug preview samples were pixel-identical to the preceding build. Ten decoded MP4 samples matched exactly and six differed by at most 0.65 mean absolute RGB levels out of 255 per sample. Minimum preview-to-export PSNR remained 44.9 and 41.2 dB.
+
+### 60 fps video export
+
+The export uses its own composition clock. The scene timeline, exposure profile, and tile plans retain their authored sampling rate. The actual output frame count drives sample selection. The 60 fps bitrate target is 1.5 times the previous target, capped at 36 Mbps. A failed 15-frame test encode or metadata check triggers a 30 fps probe at the original bitrate. Cancellation skips the retry.
+
+Local Chrome on Apple M1 Max, 1280 × 720 landscape, one sample per frame, eight matched preview checks per route. Both 10.3 s MP4s had 618 frames at 60 fps. Zurich–Milan took 9.5 s and 42.8 MB with minimum PSNR 44.7 dB. Kathmandu–Delhi took 9.4 s and 45.9 MB with minimum PSNR 41.0 dB. Those times include the probe. File sizes grew by 51% and 48% respectively. Blocking the 60 fps encoder configuration on Zurich–Milan produced a 309-frame 30 fps MP4 of the same duration.
+
+To check motion, track features in successive groups of three frames from 3–7 s. For features moving over one pixel between the outer frames, project the middle displacement onto the full displacement. Median progress at the middle frame was 50.2% in the Alps and 50.0% in the Himalayas.
+
+### Filmic tone mapping and surface-aware exposure
+
+The build and 525 tests passed. Eight matched 720p frames per route passed phone versus laptop checks in desktop Chrome. Minimum preview-to-export PSNR was 42.1 dB for Kathmandu–Delhi, 43.4 dB for London–Frankfurt, 44.7 dB for London–Johannesburg and 41.0 dB for New York–Boston. The night route sits at the threshold. Each single-sample MP4 contained 618 frames over 10.3 s at 60 fps. A six-second Kathmandu–Delhi playback check at 2560 × 1440 on the M1 Max recorded 59.5 fps in Chrome with the automatic laptop tier.
+
+### Highlight roll-off and cloud-aware exposure
+
+The production build and 528 tests passed. Five 720p routes passed the phone and laptop comparison in Chrome, with eight preview-to-export samples per route. Minimum PSNR was 41.3 dB on New York–Boston, 41.4 on Kathmandu–Delhi, 44.5 on London–Johannesburg, 42.8 on London–Frankfurt and 46.2 on Singapore–Hong Kong with GFS clouds. Each single-sample MP4 decoded as 618 frames at 60 fps over 10.3 seconds.
+
+At 2560 × 1440, the final six-second laptop-tier Chrome runs on M1 Max measured 59.6 fps on Kathmandu–Delhi and 58.0 fps on Singapore–Hong Kong. Both retained the 60 fps target and real-time playback. The cloud run overlapped local comparison processing. These runs do not measure physical phone performance.

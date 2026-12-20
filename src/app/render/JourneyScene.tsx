@@ -1,14 +1,16 @@
-import { useThree } from '@react-three/fiber';
-import { useEffect, useMemo } from 'react';
-import { useCurrentFrame } from 'remotion';
+import type { DayDetail } from './dayDetail';
+import { useFrame, useThree } from '@react-three/fiber';
+import { memo, useEffect, useMemo, useRef } from 'react';
+import { useCurrentFrame, useVideoConfig } from 'remotion';
 import * as THREE from 'three';
 import { moonPosition } from '../../shared/geo/solar';
 import { length } from '../../shared/geo/vec';
 import { AIRCRAFT_SHORT_SIDE_FRACTION, CRUISE_DISPLAY, type Timeline, evaluate, exposureAt, isSurfaceMode } from '../../shared/timeline/evaluate';
+import { displayedTick } from '../playback';
 import { Aircraft } from './Aircraft';
 import type { EarthTextures } from './assets';
 import { CIRRUS_RADIUS, CLOUD_RADIUS, type CloudSet, Clouds, type DeckLook, cloudFrameAt } from './Clouds';
-import { craftLight } from './craftLight';
+import { craftLight, meterCloudCover } from './craftLight';
 import { dayAlbedo } from './dayAlbedo';
 import type { NightDetailTextures } from './nightDetail';
 import { Atmosphere, Earth } from './Earth';
@@ -25,33 +27,49 @@ export interface SceneStats {
   t: number;
 }
 
-/**
- * Frame-driven journey scene. Everything visible is derived from evaluate(timeline, frame / fps);
- * nothing depends on wall-clock time or the previously rendered frame.
- */
-export function JourneyScene({
-  timeline,
-  textures,
-  clouds = null,
-  detail = null,
-  detailVersion = 0,
-  segments,
-  aspect,
-  onFrame,
-}: {
+interface SceneProps {
+  onDraw?: () => void;
   timeline: Timeline;
   textures: EarthTextures;
   clouds?: CloudSet | null;
   /** Full-resolution city lights near the airports; `detailVersion` changes as tiles arrive. */
+  surface?: DayDetail;
   detail?: NightDetailTextures | null;
   detailVersion?: number;
   segments: number;
   /** Width ÷ height of the frame: the camera frames the route for this shape. */
   aspect: number;
   onFrame?: (s: SceneStats) => void;
-}) {
-  const frame = useCurrentFrame();
-  const t = frame / timeline.fps;
+}
+
+// Keep the timeline at its authored rate for exposure and tile planning.
+// Memoize skipped ticks so a slower GPU actually gets fewer scene renders.
+export function JourneyScene({ stride, ...props }: SceneProps & { stride: number }) {
+  const tick = useCurrentFrame();
+  const { fps } = useVideoConfig();
+  const frame = displayedTick(tick, stride);
+  return <JourneyFrame {...props} frame={frame} t={frame / fps} />;
+}
+
+const JourneyFrame = memo(function JourneyFrame({
+  frame, t, onDraw,
+  timeline,
+  textures,
+  clouds = null,
+  detail = null,
+  surface,
+  detailVersion = 0,
+  segments,
+  aspect,
+  onFrame,
+}: SceneProps & SceneStats) {
+  const lastDraw = useRef<number | null>(null);
+  useFrame(() => {
+    if (frame === lastDraw.current) return;
+    lastDraw.current = frame;
+    onDraw?.();
+    if (window.__rrRenderedFrames !== undefined) window.__rrRenderedFrames++;
+  });
   const state = useMemo(() => evaluate(timeline, t, aspect), [timeline, t, aspect]);
   const { camera, invalidate, gl } = useThree();
   const cam = state.camera;
@@ -67,14 +85,16 @@ export function JourneyScene({
   pc.far = 200;
   pc.updateProjectionMatrix();
   // The camera's exposure for this frame, metered over the whole journey in advance (applied by display.tsx).
-  gl.toneMappingExposure = exposureAt(timeline, t);
+  const albedo = useMemo(() => dayAlbedo(gl, textures.day), [gl, textures.day]);
+  const cloudMeter = useMemo(() => clouds
+    ? (utcMs: number) => meterCloudCover(cloudFrameAt(clouds, utcMs))
+    : null, [clouds]);
+  gl.toneMappingExposure = exposureAt(timeline, t, albedo, cloudMeter);
 
   useEffect(() => {
     invalidate();
     onFrame?.({ frame, t });
-    // Rendered-frame counter for the ?measure device budget panel.
-    if (typeof window !== 'undefined' && window.__rrRenderedFrames !== undefined) window.__rrRenderedFrames++;
-  }, [frame, t, invalidate, onFrame, state, detailVersion]);
+  }, [frame, t, invalidate, onFrame, state, detailVersion, surface]);
 
   const sun = state.sun;
   const lights = useMemo(() => skyLights(state.physicalUtcMs), [state.physicalUtcMs]);
@@ -94,7 +114,7 @@ export function JourneyScene({
     lights,
     eye: cam.position,
     screenUp: cam.up,
-    albedo: dayAlbedo(gl, textures.day),
+    albedo,
     clouds: cloudFrame && { frame: cloudFrame, top: CLOUD_RADIUS, cirrus: CIRRUS_RADIUS },
   });
   // Under the deck a shadow stays off the cloud tops, and lands on them as the plane breaks out (planeShadow.ts).
@@ -105,7 +125,7 @@ export function JourneyScene({
       : [{ type: m.type, ground, heading, altitude, size: aircraftSize, aloft: altitude / CRUISE_DISPLAY, weight: m.weight, submersion, overhead }],
   );
   // The deck as drawn this frame, for its veil over a craft under it (Clouds.tsx veilMaterial).
-  const deck: DeckLook | null = cloudFrame && { frame: cloudFrame, lights, night: textures.night, shadows };
+  const deck: DeckLook | null = cloudFrame && { frame: cloudFrame, lights, shadows };
 
   return (
     <>
@@ -115,9 +135,10 @@ export function JourneyScene({
         <Sun direction={sun} visible={sunVisibleFraction(cam.position, sun)} />
       </group>
       <Moon position={moonPosition(state.physicalUtcMs)} sun={sun} />
-      <Earth textures={textures} lights={lights} segments={segments} clouds={cloudFrame} detail={detail} shadows={shadows} />
-      {cloudFrame && <Clouds frame={cloudFrame} lights={lights} night={textures.night} segments={segments} shadows={shadows} />}
-      <Atmosphere sun={sun} segments={Math.max(48, segments / 2)} shadows={shadows} />
+      {/* Keep point lights registered to the same ground mesh on every tier. */}
+      <Earth surface={surface} textures={textures} lights={lights} segments={Math.max(144, segments)} clouds={cloudFrame} detail={detail} shadows={shadows} />
+      {cloudFrame && <Clouds frame={cloudFrame} lights={lights} segments={segments} shadows={shadows} />}
+      <Atmosphere surface={surface} heightMap={textures.height} sun={sun} segments={Math.max(48, segments / 2)} shadows={shadows} />
       <Routes timeline={timeline} trail={state.trail} />
       {state.aircraft.mix.map((m) =>
         isSurfaceMode(m.type) ? (
@@ -140,4 +161,4 @@ export function JourneyScene({
       <Labels labels={state.labels} />
     </>
   );
-}
+});

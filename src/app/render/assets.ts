@@ -21,8 +21,10 @@ export interface EarthTextures {
   night: THREE.Texture;
   /** Open water (1) versus land (0), for sun glint and sky reflection: one channel, texel for texel with `day`. */
   water: THREE.Texture;
-  /** The ground's normal at 12× relief, east and north components (scripts/build-textures.py). */
-  relief: THREE.Texture;
+  /** Seasonal MODIS chlorophyll proxy and Natural Earth lake exclusion. */
+  ocean: THREE.Texture;
+  /** ETOPO land height and shelf depth, encoded by scripts/build-textures.py. */
+  height: THREE.Texture;
   quality: Quality;
   /** Month (1–12) of the Blue Marble surface in `day`. */
   month: number;
@@ -70,16 +72,20 @@ function loadTexture(
  */
 export function loadEarthTextures(quality: Quality, month: number): Promise<EarthTextures> {
   const mm = String(Math.min(12, Math.max(1, Math.round(month)))).padStart(2, '0');
-  const width = dayTextureWidth(quality, maxTextureSize());
-  const key = `${quality}/${mm}/${width}`;
+  const limit = maxTextureSize();
+  const width = dayTextureWidth(quality, limit);
+  // Keep distant city networks visible when the high-resolution airport tiles fade.
+  const nightMap = width >= 7200 ? '7200' : limit >= 3600 ? 'standard' : 'low';
+  const key = `${quality}/${mm}/${width}/${nightMap}`;
   let p = setCache.get(key);
   if (!p) {
     p = Promise.all([
       loadTexture(`${ASSET_BASE}/earth-day-${mm}-${width}.webp`),
-      loadTexture(`${ASSET_BASE}/earth-night-${quality}.webp`, THREE.NoColorSpace, THREE.RedFormat),
+      loadTexture(`${ASSET_BASE}/earth-night-${nightMap}.webp`, THREE.NoColorSpace, THREE.RedFormat),
       loadTexture(`${ASSET_BASE}/earth-water-${width}.webp`, THREE.NoColorSpace, THREE.RedFormat),
-      loadTexture(`${ASSET_BASE}/earth-relief-${quality}.webp`, THREE.NoColorSpace, THREE.RGFormat),
-    ]).then(([day, night, water, relief]) => ({ day, night, water, relief, quality, month: Number(mm) }));
+      loadTexture(`${ASSET_BASE}/earth-ocean-${mm}.webp`, THREE.NoColorSpace, THREE.RGFormat),
+      loadTexture(`${ASSET_BASE}/earth-coast-${width}.webp`, THREE.NoColorSpace, THREE.RedFormat),
+    ]).then(([day, night, water, ocean, height]) => ({ day, night, water, ocean, height, quality, month: Number(mm) }));
     p.catch(() => setCache.delete(key));
     setCache.set(key, p);
   }

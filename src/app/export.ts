@@ -4,9 +4,14 @@
  * capture differ. Exports draw at least laptop settings, and as many jittered samples per frame as the probe
  * projects will fit the time budget (tier.ts).
  */
+import { exportTiming, exportBitrate, type ExportFps } from './exportTiming';
 import type { NormalizedSceneV1 } from '../shared/scene/types';
 import { type AspectRatio, RENDER_SIZES } from '../shared/scene/constants';
-import { buildTimeline } from '../shared/timeline/evaluate';
+import { RUGGED_CELLS } from '../shared/scene/ruggedTiles';
+import { planDayDetail } from '../shared/timeline/dayDetail';
+import { sunDirection } from '../shared/geo/solar';
+import { dot } from '../shared/geo/vec';
+import { buildTimeline, type Timeline } from '../shared/timeline/evaluate';
 import type { JourneyProps } from './remotion/JourneyComposition';
 import { JourneyComposition } from './remotion/JourneyComposition';
 import {
@@ -51,13 +56,11 @@ export interface ExportCheck {
  */
 const LICENSE_KEY = (import.meta.env.VITE_REMOTION_LICENSE_KEY as string | undefined) || 'free-license';
 
-function composition(scene: NormalizedSceneV1, width: number, height: number) {
-  const tl = buildTimeline(scene);
+function composition(tl: Timeline, fps: ExportFps, width: number, height: number) {
   return {
     id: 'routereplay-journey',
     component: JourneyComposition as unknown as React.ComponentType<Record<string, unknown>>,
-    durationInFrames: tl.durationInFrames,
-    fps: tl.fps,
+    ...exportTiming(tl, fps),
     width,
     height,
     calculateMetadata: null,
@@ -83,6 +86,7 @@ export async function checkExportSupport(options: ExportOptions): Promise<Export
 }
 
 interface RunOptions {
+  fps: ExportFps;
   container: 'mp4' | 'webm';
   width: number;
   height: number;
@@ -95,6 +99,7 @@ interface RunOptions {
 
 /** A finished render, and how long it took. */
 export interface RunResult {
+  fps: ExportFps;
   blob: Blob;
   frames: number;
   samples: number;
@@ -113,16 +118,24 @@ async function run(scene: NormalizedSceneV1, opts: RunOptions): Promise<RunResul
   const { renderMediaOnWeb } = await import('@remotion/web-renderer');
   const samples = opts.samples ?? 1;
   const inputProps: JourneyProps = { scene, settings: TIERS[exportTier(tierDecision().tier)], samples, dpr: 1, capture: true };
+  // Close night views contain thousands of moving pinpoints. Reserve extra
+  // bitrate for dark departures and arrivals within the rate-dependent cap.
+  const tl = buildTimeline(scene);
+  const dark = tl.legs.some(({ circle, depMs, arrMs }) =>
+    dot(circle.a, sunDirection(depMs)) < -0.1 || dot(circle.b, sunDirection(arrMs)) < -0.1);
+  // Moving ridge shadows are costly to encode. Only count land in the
+  // nearest part of the frame, not every tile on the horizon.
+  const rugged = planDayDetail(tl, 20).some(tile => tile.score < 0.25 && RUGGED_CELLS.has(tile.cell));
   const start = performance.now();
   const stamps: number[] = [];
   const { getBlob } = await renderMediaOnWeb({
-    composition: composition(scene, opts.width, opts.height),
+    composition: composition(tl, opts.fps, opts.width, opts.height),
     inputProps,
     container: opts.container,
     muted: true,
     frameRange: opts.frameRange ?? null,
     signal: opts.signal,
-    videoBitrate: 'high',
+    videoBitrate: exportBitrate(opts.width * opts.height, opts.fps, rugged, dark),
     licenseKey: LICENSE_KEY,
     onProgress: (p) => opts.onProgress?.(p.progress, p.encodedFrames),
     // Only timed: the frame goes to the encoder as it came.
@@ -137,6 +150,7 @@ async function run(scene: NormalizedSceneV1, opts: RunOptions): Promise<RunResul
   gaps.sort((a, b) => a - b);
   return {
     blob,
+    fps: opts.fps,
     frames: stamps.length,
     samples,
     setupMs: (stamps[0] ?? end) - start,
@@ -165,6 +179,7 @@ export function decodeCheck(blob: Blob, width: number, height: number): Promise<
 
 /** What the probe found: whether this device can export, and with how many samples per frame. */
 export interface ExportProbe {
+  fps: ExportFps;
   ok: boolean;
   /** Samples per frame for the export. */
   samples: number;
@@ -184,14 +199,29 @@ export interface ExportProbe {
  */
 export async function probeExport(scene: NormalizedSceneV1, check: ExportCheck, signal?: AbortSignal): Promise<ExportProbe> {
   const tl = buildTimeline(scene);
-  const frames = tl.durationInFrames;
-  const last = Math.min(frames - 1, 14);
+
   const candidates = exportSampleCandidates(tierDecision());
-  const budgetSeconds = exportBudgetSeconds(frames / tl.fps);
+  const budgetSeconds = exportBudgetSeconds(tl.durationInFrames / tl.fps);
   const base = candidates.length === 1 ? candidates[0]! : 1;
-  const sized = { container: check.container, width: check.width, height: check.height, signal };
-  const first = await run(scene, { ...sized, frameRange: [0, last], samples: base });
-  const ok = first.blob.size > 0 && (await decodeCheck(first.blob, check.width, check.height));
+  // Codec discovery alone cannot verify a frame rate. Test the actual
+  // dimensions and bitrate, then keep the successful clock for every pass.
+  const test = async (fps: ExportFps) => {
+    const sized = { container: check.container, width: check.width, height: check.height, signal, fps };
+    const frames = exportTiming(tl, fps).durationInFrames;
+    const last = Math.min(frames - 1, 14);
+    const first = await run(scene, { ...sized, frameRange: [0, last], samples: base });
+    const ok = first.frames === last + 1 && first.blob.size > 0 && await decodeCheck(first.blob, check.width, check.height);
+    return { sized, frames, first, ok };
+  };
+  let attempt;
+  try {
+    attempt = await test(60);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    console.warn('60 fps test encode failed', error);
+  }
+  signal?.throwIfAborted();
+  const { sized, frames, first, ok } = attempt?.ok ? attempt : await test(30);
   const timing: ProbeTiming = { base, msAtBase: first.msPerFrame, top: base, msAtTop: null };
   // Worth timing more samples only if one sample leaves room in the budget.
   const room = (frames * first.msPerFrame * EXPORT_MARGIN) / 1000 < budgetSeconds;
@@ -209,7 +239,7 @@ export async function probeExport(scene: NormalizedSceneV1, check: ExportCheck, 
     timing.msAtTop = slowest;
   }
   const chosen = chooseSamples(candidates, timing, frames, budgetSeconds);
-  return { ok, samples: chosen.samples, timing, projectedSeconds: first.setupMs / 1000 + chosen.projectedSeconds, budgetSeconds };
+  return { ok, fps: sized.fps, samples: chosen.samples, timing, projectedSeconds: first.setupMs / 1000 + chosen.projectedSeconds, budgetSeconds };
 }
 
 export async function exportVideo(
@@ -218,8 +248,9 @@ export async function exportVideo(
   onProgress: (fraction: number) => void,
   signal: AbortSignal,
   samples = 1,
+  fps: ExportFps = 60,
 ): Promise<RunResult> {
-  return run(scene, { container: check.container, width: check.width, height: check.height, signal, onProgress, samples });
+  return run(scene, { fps, container: check.container, width: check.width, height: check.height, signal, onProgress, samples });
 }
 
 /**
@@ -233,5 +264,5 @@ export async function exportRange(
   options: ExportOptions = { aspect: '16:9', quality: 'standard' },
   samples = tierDecision().samples ?? 1,
 ): Promise<Blob> {
-  return (await run(scene, { container, ...exportSize(options), frameRange, samples })).blob;
+  return (await run(scene, { fps: 60, container, ...exportSize(options), frameRange, samples })).blob;
 }

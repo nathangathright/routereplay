@@ -2,7 +2,7 @@ import { useFrame, useThree } from '@react-three/fiber';
 import { type ReactNode, createContext, useContext, useEffect, useMemo } from 'react';
 import * as THREE from 'three';
 import { jitterPattern } from './jitter';
-import { sceneFromDisplay } from './toneMap';
+import { FINISH_GLSL, sceneFromDisplay } from './toneMap';
 
 export { SCENE_FROM_DISPLAY_GLSL } from './toneMap';
 
@@ -12,7 +12,7 @@ export { SCENE_FROM_DISPLAY_GLSL } from './toneMap';
  * - Scene light: the stars, the Moon, the ground, clouds, air, and aircraft. Everything with an opaque material is
  *   drawn into a half-float target in linear light, where layers blend as light does: clouds over the ground, and the
  *   air's in-scattered light added over what its transmittance lets through, colour by colour. One exposure, one
- *   per-channel Reinhard shoulder, and the sRGB encoding then turn it into the frame (the tone-map pass).
+ *   filmic curve, and the sRGB encoding then turn it into the frame (the tone-map pass).
  * - Graphics: labels, markers, route lines, the Sun's disc and glare, the vehicles, the aircraft's lamps and propeller
  *   discs, and the homepage's button. Everything with a transparent material is drawn after the tone-map pass, straight
  *   into the frame (where three.js still tone maps the materials that ask for it, as before), as the offline
@@ -99,7 +99,7 @@ export function displayReferred<M extends THREE.ShaderMaterial>(material: M): M 
   return material;
 }
 
-/** Linear light to the frame: exposure, per-channel Reinhard, and sRGB (three.js's own chunks), plus the depth. */
+/** Linear light to the frame: exposure, filmic curve, and sRGB (three.js's own chunks), plus the depth. */
 const toneMapVertex = /* glsl */ `
 void main() {
   gl_Position = vec4(position.xy, 0.0, 1.0);
@@ -107,13 +107,12 @@ void main() {
 `;
 
 const toneMapFragment = /* glsl */ `
-uniform sampler2D light;
+${FINISH_GLSL}
 uniform sampler2D depth;
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
-  gl_FragColor = vec4(texelFetch(light, p, 0).rgb, 1.0);
+  gl_FragColor = vec4(finishLight(p), 1.0);
   gl_FragDepth = texelFetch(depth, p, 0).r;
-  #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }
 `;
@@ -146,7 +145,7 @@ function createPipeline(samples: number): Pipeline {
   target.texture.minFilter = target.texture.magFilter = THREE.NearestFilter;
   target.texture.generateMipmaps = false;
   const material = new THREE.ShaderMaterial({
-    uniforms: { light: { value: target.texture }, depth: { value: target.depthTexture } },
+    uniforms: { light: { value: target.texture }, exposure: { value: 1 }, depth: { value: target.depthTexture } },
     vertexShader: toneMapVertex,
     fragmentShader: toneMapFragment,
     // Writes every pixel's depth, so the graphics drawn next are hidden where the scene is in front of them.
@@ -169,16 +168,14 @@ function createPipeline(samples: number): Pipeline {
 }
 
 /**
- * One jittered sample of scene light, tone mapped (three.js's Reinhard, as tonemapping_fragment applies it) and
+ * One jittered sample of scene light, tone mapped as in the single-sample pass and
  * weighted 1/N, added into the average. Still linear display values: the sRGB encoding comes once, after.
  */
 const accumulateFragment = /* glsl */ `
-uniform sampler2D light;
-uniform float exposure;
+${FINISH_GLSL}
 uniform float weight;
 void main() {
-  vec3 c = texelFetch(light, ivec2(gl_FragCoord.xy), 0).rgb * exposure;
-  gl_FragColor = vec4(weight * clamp(c / (vec3(1.0) + c), 0.0, 1.0), weight);
+  gl_FragColor = vec4(weight * finishLight(ivec2(gl_FragCoord.xy)), weight);
 }
 `;
 
@@ -396,6 +393,7 @@ export function LinearDisplay({ background, samples = 1, children }: { backgroun
         // Tone map into the canvas, with the scene's depth.
         renderer.setRenderTarget(null);
         renderer.clear(true, true, true);
+        quad.material.uniforms.exposure!.value = exposure;
         renderer.render(quad, quadCamera);
       }
 

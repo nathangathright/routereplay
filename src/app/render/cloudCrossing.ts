@@ -15,6 +15,23 @@
  */
 import { clamp, smoothstep } from '../../shared/geo/vec';
 
+// Fade the finished layers, not the weather fields, so the billows keep
+// their shape during twilight. The Sun direction is local to each point.
+const CLEAR_SKY = Math.sin(-12 * Math.PI / 180);
+const TWILIGHT_LIFT = 0.4;
+
+export function cloudVisibility(sunHeight: number): number {
+  const t = smoothstep(CLEAR_SKY, 0, sunHeight);
+  return t + TWILIGHT_LIFT * t * (1 - t);
+}
+
+export const CLOUD_VISIBILITY_GLSL = /* glsl */ `
+float cloudVisibility(float sunHeight) {
+  float t = smoothstep(${CLEAR_SKY.toFixed(9)}, 0.0, sunHeight);
+  return t + ${TWILIGHT_LIFT.toFixed(2)} * t * (1.0 - t);
+}
+`;
+
 /** Display heights are the real ones × 12 (CRUISE_DISPLAY in evaluate.ts), in Earth radii. */
 const DISPLAY_PER_METRE = 12 / 6_371_000;
 /**

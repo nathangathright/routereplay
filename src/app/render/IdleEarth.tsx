@@ -10,7 +10,7 @@ import { AIRCRAFT_DESIGNATORS, type AircraftType } from '../../shared/scene/airc
 import { Aircraft } from './Aircraft';
 import { type EarthTextures, type Quality, currentSurfaceMonth, loadEarthTextures } from './assets';
 import { CIRRUS_RADIUS, CLOUD_RADIUS, type CloudSet, Clouds, type DeckLook, type WeatherStep, cloudFrameAt, loadWeatherStep, releaseWeatherStep } from './Clouds';
-import { craftLight } from './craftLight';
+import { craftLight, meterCloudCover } from './craftLight';
 import { dayAlbedo } from './dayAlbedo';
 import { LinearDisplay } from './display';
 import { Atmosphere, Earth } from './Earth';
@@ -263,8 +263,9 @@ function LiveEarth({
     const inverse = g.quaternion.clone().invert();
     const forward = camera.getWorldDirection(new THREE.Vector3()).applyQuaternion(inverse);
     const up = camera.up.clone().applyQuaternion(inverse);
+    const albedo = dayAlbedo(gl, textures.day);
     const target = targetExposure(
-      meterGlobe([cameraLocal.x, cameraLocal.y, cameraLocal.z], [forward.x, forward.y, forward.z], [up.x, up.y, up.z], Math.tan(((camera as THREE.PerspectiveCamera).fov * Math.PI) / 360), sunNow),
+      meterGlobe([cameraLocal.x, cameraLocal.y, cameraLocal.z], [forward.x, forward.y, forward.z], [up.x, up.y, up.z], Math.tan(((camera as THREE.PerspectiveCamera).fov * Math.PI) / 360), sunNow, albedo, meterCloudCover(clouds)),
     );
     exposure.current = exposure.current && animate ? adaptExposure(exposure.current, target, dt) : target;
     gl.toneMappingExposure = exposure.current;
@@ -372,7 +373,7 @@ function LiveEarth({
     submersion: planeLights[i]!.submersion,
     overhead: planeLights[i]!.overhead,
   }));
-  const deck: DeckLook | null = clouds && { frame: clouds, lights, night: textures.night, shadows };
+  const deck: DeckLook | null = clouds && { frame: clouds, lights, shadows };
   // Everything lives in the Earth's frame, so the Sun, Moon, stars, sunlight, and planes stay true
   // to the clock while the globe is turned to put the camera's place in front.
   return (
@@ -384,8 +385,8 @@ function LiveEarth({
         </group>
         <Moon position={moonPosition(utc)} sun={sun} />
         <Earth textures={textures} lights={lights} segments={128} clouds={clouds} shadows={shadows} />
-        {clouds && <Clouds frame={clouds} lights={lights} night={textures.night} segments={128} shadows={shadows} />}
-        <Atmosphere sun={sun} segments={96} shadows={shadows} />
+        {clouds && <Clouds frame={clouds} lights={lights} segments={128} shadows={shadows} />}
+        <Atmosphere heightMap={textures.height} sun={sun} segments={96} shadows={shadows} />
         {flights.current.map((fl, i) => (
           <Aircraft
             key={fl.id}
@@ -444,7 +445,7 @@ export function IdleEarth({
           // Once the sharper set is on screen, free the light set's GPU copies (the day textures are large).
           // three.js uploads them again if anything uses them later.
           release = setTimeout(() => {
-            for (const k of ['day', 'night', 'water', 'relief'] as const) if (low[k] !== t[k]) low[k].dispose();
+            for (const k of ['day', 'night', 'water', 'height'] as const) if (low[k] !== t[k]) low[k].dispose();
           }, 2000);
         });
       })

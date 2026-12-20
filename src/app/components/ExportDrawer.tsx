@@ -95,7 +95,7 @@ export function ExportDrawer({ job, open, onClose }: { job: ExportJob; open: boo
             </>
           )}
           {phase?.kind === 'done' && (
-            <p className="note">{(phase.size / 1_048_576).toFixed(1)} MB · made on this device, nothing uploaded</p>
+            <p className="note">{(phase.size / 1_048_576).toFixed(1)} MB · {phase.fps} fps · made on this device, nothing uploaded</p>
           )}
           {phase?.kind === 'cancelled' && <p className="note">Export cancelled.</p>}
           {phase?.kind === 'failed' && <p className="note">Export failed: {phase.message}. Playback and sharing are unaffected. You can try again.</p>}

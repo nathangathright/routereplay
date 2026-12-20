@@ -13,3 +13,12 @@ renders/
 src/server/generated/
 backups/
 .twombly/
+
+# Unchanged assets carried forward by scripts/generate.mjs
+/public/assets/2026-12-20/earth-day-*
+/public/assets/2026-12-20/earth-water-*
+/public/assets/2026-12-20/earth-relief-*
+/public/assets/2026-12-20/earth-night-standard.webp
+/public/assets/2026-12-20/earth-night-low.webp
+/public/assets/2026-12-20/earth-night-detail-*/
+/public/assets/2026-12-20/BarlowCondensed-*

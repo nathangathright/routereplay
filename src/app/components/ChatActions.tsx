@@ -161,7 +161,7 @@ export function ExportProgress({ phase, onCancel }: { phase: ExportPhase; onCanc
  * The exported video as a file to save: the trip's name over its size and frame. The whole row is the download link,
  * so it's easy to hit on a phone; the file keeps its descriptive name (`name`).
  */
-function VideoFile({ title, url, name, size, width, height }: { title: string; url: string; name: string; size: number; width: number; height: number }) {
+function VideoFile({ title, url, name, size, width, height, fps }: { fps: number; title: string; url: string; name: string; size: number; width: number; height: number }) {
   const mb = `${(size / 1_048_576).toFixed(1)} MB`;
   return (
     <>
@@ -179,7 +179,7 @@ function VideoFile({ title, url, name, size, width, height }: { title: string; u
             <span className="truncate">{title}</span>
           </ItemTitle>
           <ItemDescription className="text-xs">
-            {mb} · {width} × {height}
+            {mb} · {width} × {height} · {fps} fps
           </ItemDescription>
         </ItemContent>
         <ItemActions>
@@ -221,7 +221,7 @@ export function ExportResult({
         </Alert>
       )}
       {phase.kind === 'done' && (
-        <VideoFile title={title} url={phase.url} name={phase.name} size={phase.size} width={phase.width} height={phase.height} />
+        <VideoFile fps={phase.fps} title={title} url={phase.url} name={phase.name} size={phase.size} width={phase.width} height={phase.height} />
       )}
       {phase.kind === 'cancelled' && <p className="text-muted-foreground">Export cancelled.</p>}
       {phase.kind === 'failed' && (

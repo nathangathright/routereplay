@@ -24,6 +24,20 @@ function setUp(elevation: number, caster: Partial<ShadowCaster> = {}) {
 }
 
 describe('aircraft shadow', () => {
+  it('keeps silhouettes distinct when three aircraft share the shadow texture', () => {
+    const { c, u } = setUp(45 * DEG);
+    setPlaneShadowUniforms(u, [c, { ...c, type: 'A320' }, c], c.ground);
+    const layers = u.casterLayer!.value as number[];
+    expect(layers[0]).toBe(layers[2]);
+    expect(layers[0]).not.toBe(layers[1]);
+    const { data, width, height } = (u.shadowMasks!.value as THREE.DataArrayTexture).image;
+    const size = width * height * 4;
+    for (const [i, type] of (['B77W', 'A320'] as const).entries()) {
+      const offset = layers[i]! * size;
+      expect(data!.subarray(offset, offset + size)).toEqual(shadowLevels(type));
+    }
+  });
+
   it('rasterizes the same symmetric silhouette every time, clear of the mask edges', () => {
     const a = silhouette('A320');
     expect(silhouette('A320')).toEqual(a);

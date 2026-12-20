@@ -1,7 +1,7 @@
 /**
  * Which night-detail tiles a journey needs, and when.
  *
- * Everywhere, the globe draws city lights from the global night map (11–20 km per texel). Where the camera comes
+ * Everywhere, the globe draws city lights from the global night map (5.6–20 km per equatorial texel). Where the camera comes
  * close, the shader swaps in tiles of the full-resolution Black Marble (about 0.93 km per pixel): one tile per 5°
  * cell that has any light (scripts/build-textures.py). How much of the tile it uses at a ground point depends only
  * on how far the camera is and how obliquely it sees the point (DETAIL_FADE_KM), so preview and export agree at
@@ -33,7 +33,7 @@ export const DETAIL_TILE: Record<Quality, { cell: number; gutter: number }> = {
  * ignores the frame, so the detailed area is a circle whatever the frame's shape. At the closest airport framing
  * (1.35 km per pixel at the centre) the detail is whole for 1,210 km around and gone by 1,540 km, the left and
  * right edges of a 16:9 frame; in between it blurs into the global map. As the camera climbs it lasts at the
- * centre until pixels are 4 km across and is gone by 6 km, where the global night map is magnified only 2×.
+ * centre until pixels are 4 km across and is gone by 6 km, where the 7200-wide night map is close to native scale.
  */
 export const DETAIL_FADE_KM_PER_PX = [4, 6] as const;
 /** The same, as the camera's distance divided by the cosine of the viewing angle, in Earth radii (the shader's unit). */

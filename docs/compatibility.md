@@ -5,8 +5,8 @@
 | Field | Meaning | Current |
 | --- | --- | --- |
 | `schemaVersion` | Authoring contract (`/schemas/scene-v1.json`) | 1 |
-| `compatibility.rendererVersion` | Semver of the timeline and scene code | 2.7.0 |
-| `compatibility.assetManifestVersion` | Directory under `/assets/` holding textures and font when the record was saved | 2026-11-12 |
+| `compatibility.rendererVersion` | Semver of the timeline and scene code | 2.8.0 |
+| `compatibility.assetManifestVersion` | Directory under `/assets/` holding textures and font when the record was saved | 2026-12-20 |
 | `compatibility.airportDataVersion` | Airport table used to normalize the record | `2026-11-11.<hash>` |
 
 Normalization happens once, when the agent writes the scene. Published snapshots store the normalized record, so later airport-table or default changes never alter a published journey.
@@ -17,7 +17,7 @@ The player plays a record when its schema version is supported and its renderer 
 
 - **Patch and minor renderer changes** (bug fixes, quality improvements) must keep `tests/fixtures/publication-v1.json` passing, including its golden evaluated states (`publication-v1.golden.json`: camera, aircraft, sun, trail, and labels at fixed frames). Visual output may improve, but timing, route facts, and framing intent must not change.
 - **A change that alters golden states** (new pacing model, different camera curves) requires a renderer **major** bump. Before releasing it, either keep the previous renderer available for old records, or add a tested migration that re-normalizes old snapshots and explain the change to owners. Do not regenerate golden files to make a failing test pass.
-- **Asset updates** go in a new `/assets/<version>/` directory. Pages load the current directory, not the one a record pinned, because the shaders are tuned for the current textures; the pinned version records what the journey was saved with. Old directories stay deployed so a page still running an earlier build keeps finding its files ([assets.md](assets.md#static-assets-publicassets2026-11-12)).
+- **Asset updates** go in a new `/assets/<version>/` directory. Pages load the current directory, not the one a record pinned, because the shaders are tuned for the current textures; the pinned version records what the journey was saved with. Old directories stay deployed so a page still running an earlier build keeps finding its files ([assets.md](assets.md#static-assets-publicassets2026-12-20)).
 - **Schema v2**, if needed, gets a new schema file, a new fixture, and its own golden states. v1 keeps validating.
 
 Renderer 2.0 (November 2026) replaced the camera presets with the offline renderer's single camera and moved time through the start and end holds (see [decisions.md](decisions.md#one-camera-the-offline-renderers)). It also added weather-model clouds (`environment.weather: "clouds"` with a pinned `environment.cloudRun`), made `legs[].aircraft` (an ICAO type designator) required, and dropped `presentation.camera`, `presentation.aspectRatio`, and `assets.aircraft`. This was a development reset: no outside agents or owners existed yet, so there is no migration. 1.x records show the "can't be played here" page with their route summary, and the fixture and its golden states were regenerated for 2.0. From here on the policy above applies. The ocean-glint water mask joined the existing asset directory because it adds a file and changes none. Its sharper replacements, one per day-texture width, joined it the same way, and so did the terrain relief maps (November 12, 2026). The old mask was deleted rather than kept: with no users yet, no page still runs the build that loaded it.
@@ -39,6 +39,8 @@ It also veils an aircraft or vehicle under the cloud deck and lights it like the
 And it adds hardware tiers and draws exports with several jittered samples per frame where the device has time for them ([decisions.md](decisions.md#hardware-tiers-and-cleaner-exports)). Playback draws exactly as before on phones and laptops, and a phone's export too; an export from a laptop or desktop is antialiased. No tier reaches the timeline: the golden states and the storyboard fixture are unchanged.
 
 Renderer 2.7 (November 17, 2026) pulls each flight back by its own length instead of its share of the trip's longest leg ([decisions.md](decisions.md#flights-pull-back-by-their-own-length)). That changes the camera on every flight that isn't long-haul. In the fixture, Chicago–San Francisco climbs a little higher (its storyboard view radius went from 1,710 to 2,000 km at one keyframe and from 920 to 960 km at another, and one golden camera position moved), so the golden states and the storyboard were regenerated; San Francisco–Auckland, timing, aircraft, Sun, trail, and labels are unchanged, and the fixture record itself was not rewritten. By the rule above this calls for a major version. It stays minor for the same reason as 2.2: there are no users yet, and a major would make every saved journey unplayable.
+
+Renderer 2.8 (December 20, 2026) adds height-based relief and shelf colours, wind-dependent reflections, finer cloud detail, twilight lighting, a sharper city map and a shared display curve for playback and export. The camera, timeline and saved fixture states are unchanged. The December asset set includes the unchanged November assets copied at build time.
 
 Pixel-identical output across GPUs is not promised, and since 2.6 neither is it across machines' exports, which may draw different numbers of samples. The golden states pin what is drawn, not how a GPU rasterizes it.
 

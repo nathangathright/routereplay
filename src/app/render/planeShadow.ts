@@ -14,7 +14,7 @@
  */
 import * as THREE from 'three';
 import { type Vec3, cross, dot, length, normalize, scale, smoothstep, sub } from '../../shared/geo/vec';
-import type { AircraftType } from '../../shared/scene/aircraft';
+import { AIRCRAFT_DESIGNATORS, type AircraftType } from '../../shared/scene/aircraft';
 import { SLOT, aircraftRadius, airframeModel } from './airframe';
 
 const DEG = Math.PI / 180;
@@ -175,27 +175,24 @@ export function shadowLevels(type: AircraftType): Uint8Array {
   return out;
 }
 
-const masks = new Map<AircraftType, THREE.DataTexture>();
+// Share one sampler across all three aircraft. The ground shader otherwise
+// exceeds the WebGL 2 minimum of 16 texture units with the ocean map active.
+const layerBytes = MASK_SIZE * MASK_SIZE * 4;
+const masks = new THREE.DataArrayTexture(
+  new Uint8Array(layerBytes * AIRCRAFT_DESIGNATORS.length), MASK_SIZE, MASK_SIZE, AIRCRAFT_DESIGNATORS.length,
+);
+masks.magFilter = masks.minFilter = THREE.LinearFilter;
+masks.needsUpdate = true;
+const ready = new Set<AircraftType>();
 
-/** The silhouette as a texture, made on first use and kept for the life of the page, like the airframe. */
-function shadowMask(type: AircraftType): THREE.DataTexture {
-  let texture = masks.get(type);
-  if (!texture) {
-    texture = new THREE.DataTexture(shadowLevels(type), MASK_SIZE, MASK_SIZE, THREE.RGBAFormat, THREE.UnsignedByteType);
-    texture.magFilter = texture.minFilter = THREE.LinearFilter;
-    texture.needsUpdate = true;
-    masks.set(type, texture);
+function shadowLayer(type: AircraftType): number {
+  const layer = AIRCRAFT_DESIGNATORS.indexOf(type);
+  if (!ready.has(type)) {
+    masks.image.data!.set(shadowLevels(type), layer * layerBytes);
+    masks.needsUpdate = true;
+    ready.add(type);
   }
-  return texture;
-}
-
-let blank: THREE.DataTexture | null = null;
-function blankMask(): THREE.DataTexture {
-  if (!blank) {
-    blank = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
-    blank.needsUpdate = true;
-  }
-  return blank;
+  return layer;
 }
 
 const casterSlots = Array.from({ length: MAX_CASTERS }, (_, i) => i);
@@ -204,7 +201,8 @@ const casterSlots = Array.from({ length: MAX_CASTERS }, (_, i) => i);
 export function planeShadowUniforms(): Record<string, THREE.IUniform> {
   const vectors = () => ({ value: casterSlots.map(() => new THREE.Vector4()) });
   return {
-    ...Object.fromEntries(casterSlots.map((i) => [`shadowMask${i}`, { value: blankMask() }])),
+    shadowMasks: { value: masks },
+    casterLayer: { value: casterSlots.map(() => 0) },
     casterUp: vectors(),
     casterRight: vectors(),
     casterForward: vectors(),
@@ -229,8 +227,8 @@ export function setPlaneShadowUniforms(u: Record<string, THREE.IUniform>, caster
     const sunHeight = dot(up, sun);
     const strength = c ? SHADOW_DEPTH * c.weight * shadowOn(surface, c) * smoothstep(0, SHADOW_FULL_SUN, Math.asin(sunHeight)) : 0;
     lights[i]!.w = strength;
-    u[`shadowMask${i}`]!.value = c && strength > 0 ? shadowMask(c.type) : blankMask();
     if (!c || strength <= 0) continue;
+    u.casterLayer!.value[i] = shadowLayer(c.type);
     // Softer the higher it flies: 0 picks the sharpest level, 2 the softest.
     blurs[i] = 2 * Math.min(1, Math.max(0, c.aloft));
     const right = normalize(cross(up, normalize(c.heading)));
@@ -264,7 +262,8 @@ export function setPlaneShadowUniforms(u: Record<string, THREE.IUniform>, caster
  * elsewhere.
  */
 export const PLANE_SHADOW_GLSL = /* glsl */ `
-${casterSlots.map((i) => `uniform sampler2D shadowMask${i};`).join('\n')}
+uniform highp sampler2DArray shadowMasks;
+uniform float casterLayer[${MAX_CASTERS}];
 uniform vec4 casterUp[${MAX_CASTERS}];      // xyz: up at the aircraft; w: its shadow height above the ground
 uniform vec4 casterRight[${MAX_CASTERS}];   // xyz: toward its right wingtip; w: its length
 uniform vec4 casterForward[${MAX_CASTERS}]; // xyz: toward its nose, level; w: cosine of its shadow's reach from below it
@@ -290,7 +289,7 @@ vec3 casterUv(int i, vec3 n) {
 
 float planeShadow(vec3 n) {
   float shade = 0.0;
-${casterSlots.map((i) => `  vec3 c${i} = casterUv(${i}, n);\n  if (c${i}.z > 0.0) shade += c${i}.z * casterCover(textureLod(shadowMask${i}, c${i}.xy, 0.0).rgb, casterBlur[${i}]);`).join('\n')}
+${casterSlots.map((i) => `  vec3 c${i} = casterUv(${i}, n);\n  if (c${i}.z > 0.0) shade += c${i}.z * casterCover(textureLod(shadowMasks, vec3(c${i}.xy, casterLayer[${i}]), 0.0).rgb, casterBlur[${i}]);`).join('\n')}
   return 1.0 - min(shade, 1.0);
 }
 `;

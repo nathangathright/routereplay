@@ -25,7 +25,7 @@ import {
 } from '../geo/vec';
 import type { AircraftType } from '../scene/aircraft';
 import { type AspectRatio, HOLD_MINUTES, SURFACE_MODES, type SurfaceMode } from '../scene/constants';
-import { exposureProfile, meterGlobe } from './exposure';
+import { type Albedo, type CloudMeter, exposureProfile, meterGlobe, sampleExposure } from './exposure';
 import { type LabelState, labelsAt } from './labels';
 import type { NormalizedSceneV1 } from '../scene/types';
 
@@ -536,29 +536,28 @@ export function evaluate(tl: Timeline, tIn: number, aspect: number = DEFAULT_ASP
 
 export const frameToTime = (frame: number, fps: number): number => frame / fps;
 
-const exposures = new WeakMap<Timeline, Float32Array>();
+const exposures = new WeakMap<Timeline, { albedo: Albedo | null; clouds: CloudMeter | null; profile: Float32Array }>();
 
 /**
- * Camera exposure at presentation time `t` (see exposure.ts). It is metered once per frame over the whole
+ * Camera exposure at presentation time `t` (see exposure.ts). It is metered every four authored frames over the whole
  * journey, in order, so any frame reproduces the same value however playback seeks. The meter sees the
  * square around the frame's centre that every screen shape shares (70° across), so the shape doesn't matter.
  */
-export function exposureAt(tl: Timeline, t: number): number {
-  let profile = exposures.get(tl);
+export function exposureAt(tl: Timeline, t: number, albedo: Albedo | null = null, clouds: CloudMeter | null = null): number {
+  const stride = 4;
+  const dt = stride / tl.fps;
+  const cached = exposures.get(tl);
+  let profile = cached?.albedo === albedo && cached.clouds === clouds ? cached.profile : null;
   if (!profile) {
-    const meters = new Float64Array(tl.durationInFrames + 1);
+    const meters = new Float64Array(Math.ceil(tl.durationInFrames / stride) + 1);
     const tanHalf = Math.tan(SHORT_SIDE_FOV / 2);
     for (let i = 0; i < meters.length; i++) {
-      const k = kinematics(tl, i / tl.fps);
+      const k = kinematics(tl, Math.min(tl.duration, i * dt));
       const camera = scale(k.eye, k.distance);
-      meters[i] = meterGlobe(camera, scale(k.eye, -1), northUp(k.eye, k.heading), tanHalf, sunDirection(k.physicalUtcMs));
+      meters[i] = meterGlobe(camera, scale(k.eye, -1), northUp(k.eye, k.heading), tanHalf, sunDirection(k.physicalUtcMs), albedo, clouds?.(k.physicalUtcMs));
     }
-    profile = exposureProfile(meters, 1 / tl.fps);
-    exposures.set(tl, profile);
+    profile = exposureProfile(meters, dt);
+    exposures.set(tl, { albedo, clouds, profile });
   }
-  const x = clamp(t * tl.fps, 0, profile.length - 1);
-  const i = Math.floor(x);
-  const a = profile[i]!;
-  const b = profile[Math.min(i + 1, profile.length - 1)]!;
-  return a + (b - a) * (x - i);
+  return sampleExposure(profile, t / dt);
 }

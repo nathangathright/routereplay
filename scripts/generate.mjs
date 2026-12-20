@@ -5,11 +5,26 @@
  *   are rendered from them.
  * - airports.ts holds the airport table as one string, one airport per line (see src/server/airports/index.ts).
  */
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const read = (p) => readFile(path.join(root, p), 'utf8');
+
+// Keep the previous immutable URLs working without checking in another copy
+// of every unchanged texture and tile. A fresh checkout runs gen before dev,
+// build and test. Never replace files produced by the texture builder.
+const oldAssets = 'public/assets/2026-11-12';
+const newAssets = 'public/assets/2026-12-20';
+const previousAssets = JSON.parse(await read(oldAssets + '/manifest.json'));
+const inherited = previousAssets.files.map((file) => file.path);
+inherited.push('BarlowCondensed-OFL.txt');
+for (const name of inherited) {
+  await cp(path.join(root, oldAssets, name), path.join(root, newAssets, name), {
+    recursive: true,
+    force: false,
+  });
+}
 
 async function emit(name, out) {
   const target = path.join(root, 'src/server/generated', name);

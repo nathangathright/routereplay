@@ -50,6 +50,7 @@ function fakePlayer() {
     isPlaying: () => playing,
     whenRendered: async () => true,
     tier: () => 'laptop' as const,
+    targetFps: () => 60,
   } satisfies JourneyPlayerHandle;
 }
 

@@ -103,6 +103,7 @@ export function MeasurePanel({ scene, player }: { scene: NormalizedSceneV1; play
         rafMedianMs: q(0.5),
         rafP95Ms: q(0.95),
         tierAfterPlayback: p.tier(),
+        targetFps: player.current?.targetFps() ?? null,
       });
 
       // Export: capability check, probe, full render (kept in memory, not downloaded).
@@ -118,13 +119,14 @@ export function MeasurePanel({ scene, player }: { scene: NormalizedSceneV1; play
           exportCodec: check.codec,
           probeOk: probe.ok,
           probeMsPerFrame: `${probe.timing.msAtBase.toFixed(1)} at ${probe.timing.base} sample(s)${probe.timing.msAtTop === null ? '' : `, ${probe.timing.msAtTop.toFixed(1)} at ${probe.timing.top}`}`,
+          exportFps: probe.fps,
           exportSamples: probe.samples,
           exportProjectedSeconds: +probe.projectedSeconds.toFixed(1),
           exportBudgetSeconds: probe.budgetSeconds,
         });
         if (!probe.ok) return set({ status: 'done' });
         const f0 = performance.now();
-        const result = await mod.exportVideo(scene, check, () => undefined, new AbortController().signal, probe.samples);
+        const result = await mod.exportVideo(scene, check, () => undefined, new AbortController().signal, probe.samples, probe.fps);
         const decoded = await mod.decodeCheck(result.blob, check.width, check.height);
         set({
           status: 'done',

@@ -131,6 +131,19 @@ const vec3 SUN_ABOVE_AIR = vec3(1.0);
 // to suit its own exposure and tone mapping.)
 const vec3 SOLAR_RADIANCE = PI * SUN_ABOVE_AIR;
 
+// Artistic compensation for the shorter grazing paths in the stretched atmosphere.
+// Local solar elevation (mu = sine of altitude) drives both dawn and dusk. The
+// highest clouds still see a red sun after the ground has lost direct light.
+vec3 grazingSun(float mu) {
+  vec3 gold = mix(vec3(2.28, 0.43, 0.19), vec3(1.90, 0.98, 0.36), smoothstep(-0.055, 0.115, mu));
+  return mix(gold, vec3(1.0), smoothstep(0.075, 0.28, mu));
+}
+
+// Cool diffuse fill in Earth's shadow. The source sky already fades toward night.
+vec3 twilightSky(float mu) {
+  return mix(vec3(0.53, 0.57, 1.42), vec3(1.0), smoothstep(-0.085, 0.14, mu));
+}
+
 // Scattering phase functions per steradian, for the cosine c of the angle between the light and the view ray:
 // air (Rayleigh) and haze (Henyey–Greenstein, g = 0.76).
 float airPhase(float c) {
@@ -330,7 +343,7 @@ vec3 cityLights(vec3 n, float level) {
   lampMix /= total;
   curfew /= total;
   shares.xy += vec2(0.06, -0.06) * district;
-  lampMix.xz += vec2(0.12, -0.12) * region;
+  lampMix.xz += vec2(0.22, -0.22) * region;
 
   // Switching: street lights come on as the sky darkens past about 16 lux and go off at dawn at about three
   // times that; building lights follow 100 lux. Thresholds vary from place to place.
@@ -345,16 +358,22 @@ vec3 cityLights(vec3 n, float level) {
   // Schedules by local mean solar time: buildings and signs go dark late at night, streets dim a little
   // around 3 am, and offices light up again early in the morning.
   float hour = mod(utcHours + degrees(atan(-n.z, n.x)) / 15.0, 24.0);
-  float building = clamp(0.12 + 0.88 * occupied(hour, 16.5, curfew.x, 0.65) + 0.33 * exp(-0.5 * pow(wrapHours(hour - 6.5) / 0.8, 2.0)), 0.0, 1.0);
+  // GLSL pow is undefined for a negative base, including before the peak hour.
+  float morning = wrapHours(hour - 6.5) / 0.8;
+  float overnight = wrapHours(hour - 3.0) / 1.7;
+  float building = clamp(0.12 + 0.88 * occupied(hour, 16.5, curfew.x, 0.65) + 0.33 * exp(-0.5 * morning * morning), 0.0, 1.0);
   float signs = 0.08 + 0.92 * occupied(hour, 16.0, curfew.y, 0.45);
-  float outdoor = 1.0 - 0.12 * exp(-0.5 * pow(wrapHours(hour - 3.0) / 1.7, 2.0));
+  float outdoor = 1.0 - 0.12 * exp(-0.5 * overnight * overnight);
   vec4 schedule = mix(vec4(0.979, 0.39, 0.37, 1.0), vec4(outdoor, building, signs, 1.0), 1.0 - n.y * n.y);
 
   // The always-on share follows daylight too (the offline renderer keeps it lit by day), so no specks of
   // city light show on sunlit ground.
   vec4 on = shares * schedule * vec4(street, indoors, indoors, indoors);
   vec3 streetColour = (lampMix.x * SODIUM + lampMix.y * WARM + lampMix.z * NEUTRAL) / (lampMix.x + lampMix.y + lampMix.z);
-  vec3 rgb = (on.x + on.w) * streetColour + on.y * WARM + on.z * mix(NEUTRAL, COOL, 0.5);
+  // Concentrated commercial areas have a cooler mix than the surrounding roads.
+  float centre = smoothstep(0.13, 0.85, level) * (0.65 + 0.45 * district);
+  vec3 rgb = (on.x + on.w) * mix(streetColour, NEUTRAL, centre)
+           + on.y * mix(WARM, COOL, centre) + on.z * mix(NEUTRAL, COOL, 0.5);
   return ${f(CITY_EMISSION, 3)} * level * rgb;
 }
 `;

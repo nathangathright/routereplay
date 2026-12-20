@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { COVER_LEVELS, EROSION, EROSION_OFFSET, EROSION_SCALE, SHAPE_SIZE, cellularShapes, coverTables, lobe, sampleShape, seeded } from '../src/app/render/cloudShapes';
+import { BILLOW_MEAN, COVER_LEVELS, EROSION, EROSION_OFFSET, EROSION_SCALE, SHAPE_SIZE, cellularShapes, coverTables, lobe, sampleShape, seeded } from '../src/app/render/cloudShapes';
 
 const { rgba } = cellularShapes();
 const tables = coverTables(rgba);
@@ -9,6 +9,12 @@ const shapeAt = (x: number, y: number, z: number) =>
 describe('cellular billows', () => {
   it('is the same every time it is built', () => {
     expect(cellularShapes().rgba).toEqual(rgba);
+  });
+
+  it('centres fine detail without biasing cloud height', () => {
+    let sum = 0;
+    for (let i = 0; i < rgba.length; i += 4) sum += rgba[i]!;
+    expect(sum / (255 * SHAPE_SIZE ** 3)).toBeCloseTo(BILLOW_MEAN, 3);
   });
 
   it('tiles: sampling a whole tile away gives the same value', () => {

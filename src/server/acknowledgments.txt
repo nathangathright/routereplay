@@ -13,12 +13,27 @@ Black Marble 2016 (city lights at night)
   NASA Earth Observatory images by Joshua Stevens, using Suomi NPP VIIRS
   data from Miguel Román, NASA's Goddard Space Flight Center
   https://commons.wikimedia.org/wiki/File:BlackMarble20161km.jpg
+  https://science.nasa.gov/earth/earth-observatory/earth-at-night/maps/
 
 Both images are in the public domain. Route Replay is not affiliated with
 or endorsed by NASA.
 
-ETOPO 2022 15 Arc-Second Global Relief Model (mountains and valleys,
-shaded by the Sun and Moon)
+Aqua MODIS chlorophyll-a (2020, monthly composites)
+  NASA/GSFC Ocean Biology Processing Group via NOAA CoastWatch
+  https://coastwatch.pfeg.noaa.gov/erddap/griddap/erdMH1chlamday.html
+  Monthly logarithmic averages blended with neighbouring months and the
+  annual mean to estimate seasonal ocean colour.
+
+GHS-BUILT-S R2023A (2015 built-up surface)
+  European Commission, Joint Research Centre
+  © European Union, 1995-2026
+  https://human-settlement.emergency.copernicus.eu/ghs_buS2023.php
+  CC BY 4.0 https://creativecommons.org/licenses/by/4.0/
+  Resampled and combined with NASA imagery to estimate variations
+  in the brightness of urban lights.
+
+ETOPO 2022 15 Arc-Second Global Relief Model (land elevation and
+shallow-water depth)
   NOAA National Centers for Environmental Information, 2022. Public domain.
   https://doi.org/10.25921/fd45-gt74
 

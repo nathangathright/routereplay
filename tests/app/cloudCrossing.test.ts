@@ -159,6 +159,9 @@ describe('the veil', () => {
   it('runs the deck’s own shader over the craft, only where the craft is the front-most surface', () => {
     const scene = veilMaterial(true, false);
     const graphics = veilMaterial(true, true);
+    expect(scene.fragmentShader).toContain('alpha * cloudVisibility(elevation)');
+    expect(scene.fragmentShader).not.toContain('cityLights(');
+    expect(scene.uniforms).not.toHaveProperty('nightMap');
     expect(DECK_GLSL).toContain('vec4 deck(vec3 n)');
     expect(scene.fragmentShader).toContain(DECK_GLSL);
     expect(scene.fragmentShader).toMatch(/vec4 cloud = deck\(n\);/);

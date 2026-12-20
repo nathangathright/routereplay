@@ -58,6 +58,7 @@ export type ExportPhase =
       width: number;
       height: number;
       samples: number;
+      fps: number;
       msPerFrame: number;
       seconds: number;
       projectedSeconds: number;
@@ -88,7 +89,7 @@ export async function runExport(scene: NormalizedSceneV1, choice: ExportChoice, 
         `; ${probe.samples} sample(s), projected ${probe.projectedSeconds.toFixed(1)} s of a ${probe.budgetSeconds} s budget.`,
     );
     report({ kind: 'exporting', progress: 0 });
-    const result = await mod.exportVideo(scene, check, (p) => report({ kind: 'exporting', progress: p }), signal, probe.samples);
+    const result = await mod.exportVideo(scene, check, (p) => report({ kind: 'exporting', progress: p }), signal, probe.samples, probe.fps);
     console.info(
       `Export: ${result.frames} frames at ${result.samples} sample(s) in ${(result.totalMs / 1000).toFixed(1)} s ` +
         `(setup ${(result.setupMs / 1000).toFixed(1)} s, then ${result.msPerFrame.toFixed(1)} ms a frame).`,
@@ -100,6 +101,7 @@ export async function runExport(scene: NormalizedSceneV1, choice: ExportChoice, 
       size: result.blob.size,
       width: check.width,
       height: check.height,
+      fps: result.fps,
       samples: result.samples,
       msPerFrame: Math.round(result.msPerFrame * 10) / 10,
       seconds: Math.round(result.totalMs / 100) / 10,

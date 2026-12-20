@@ -1,3 +1,7 @@
+import { RUGGED_CELLS } from '../src/shared/scene/ruggedTiles';
+import { FINE_LIGHT_CELLS } from '../src/shared/scene/fineLights';
+import { FINE_TILE_CELLS } from '../src/shared/scene/fineTiles';
+import { DAY_TILE_CELLS } from '../src/shared/scene/dayTiles';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
@@ -66,7 +70,7 @@ describe('asset directory', () => {
   };
   const sha256 = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
 
-  it('has a day texture for every month and a water mask at every width', () => {
+  it('has a day texture for every month and water and elevation at every width', () => {
     expect(manifest.version).toBe(ASSET_MANIFEST_VERSION);
     for (const width of DAY_TEXTURE_WIDTHS) {
       for (let month = 1; month <= 12; month++) {
@@ -74,12 +78,28 @@ describe('asset directory', () => {
         const file = manifest.files.find((f) => f.path === `earth-day-${mm}-${width}.webp`);
         expect(file, `earth-day-${mm}-${width}.webp`).toMatchObject({ kind: 'earth-day', month, width });
       }
+      expect(manifest.files.find((f) => f.path === `earth-height-${width}.webp`)).toMatchObject({ kind: 'earth-height', width });
+      expect(manifest.files.find((f) => f.path === `earth-coast-${width}.webp`)).toMatchObject({
+        kind: 'earth-coast', width, height: width / 2,
+      });
       const water = manifest.files.find((f) => f.path === `earth-water-${width}.webp`);
       expect(water, `earth-water-${width}.webp`).toMatchObject({ kind: 'earth-water', width });
     }
+    expect(manifest.files.find((f) => f.path === 'earth-night-7200.webp')).toMatchObject({ kind: 'earth-night', width: 7200 });
     for (const name of ['earth-night-low.webp', 'earth-night-standard.webp', 'earth-relief-low.webp', 'earth-relief-standard.webp', 'BarlowCondensed-SemiBold.ttf', 'BarlowCondensed-OFL.txt']) {
       expect(existsSync(`${dir}${name}`), name).toBe(true);
     }
+  });
+
+  it('ships distinct seasonal ocean observations for each surface month', () => {
+    const hashes = new Set<string>();
+    for (let month = 1; month <= 12; month++) {
+      const name = `earth-ocean-${String(month).padStart(2, '0')}.webp`;
+      const file = manifest.files.find((f) => f.path === name);
+      expect(file, name).toMatchObject({ kind: 'earth-ocean', month, width: 2160, height: 1080 });
+      hashes.add(file!.sha256);
+    }
+    expect(hashes.size).toBe(12);
   });
 
   it('matches the hashes in its manifest', () => {
@@ -89,6 +109,46 @@ describe('asset directory', () => {
       expect(bytes.length, f.path).toBe(f.bytes);
       expect(sha256(bytes), f.path).toBe(f.sha256);
     }
+  });
+
+  it('ships the same land cells with verified gutters and hashes for every month', () => {
+    const expected = [...DAY_TILE_CELLS].map(cell => cell + '.webp').sort();
+    for (let month = 1; month <= 12; month++) {
+      const path = 'blue-marble-' + String(month).padStart(2, '0');
+      const record = manifest.files.find(f => f.path === path);
+      expect(record).toMatchObject({ month, degrees: 10, width: 608, gutter: 4, tiles: expected.length });
+      expect(readdirSync(dir + path).sort()).toEqual(expected);
+      const listing = expected.map(name => sha256(readFileSync(dir + path + '/' + name)) + '  ' + name + '\n');
+      expect(sha256(listing.join(''))).toBe(record!.sha256);
+    }
+  });
+
+  it.each([
+    ['elevation', DAY_TILE_CELLS],
+    ['ridges', RUGGED_CELLS],
+    ['blue-marble-fine', FINE_TILE_CELLS],
+    ['black-marble-fine', FINE_LIGHT_CELLS],
+  ] as const)('matches %s to the planner and source manifest', (path, cells) => {
+    const record = manifest.files.find(f => f.path === path);
+    const names = [...cells].map(cell => cell + '.webp').sort();
+    const layout = path === 'elevation'
+      ? { degrees: 10, width: 608, gutter: 4, metresPerStep: 35 }
+      : path === 'ridges'
+        ? { degrees: 10, width: 1216, gutter: 8, metresPerStep: 35 }
+        : { degrees: 5, width: 1216, gutter: 8 };
+    expect(record).toMatchObject({ ...layout, tiles: names.length });
+    expect(readdirSync(dir + path).sort()).toEqual(names);
+    const listing = names.map(name => sha256(readFileSync(dir + path + '/' + name)) + '  ' + name + '\n');
+    expect(sha256(listing.join(''))).toBe(record!.sha256);
+  });
+
+  it('credits the resampled settlement grid in the distributed light atlas', () => {
+    const record = manifest.files.find(f => f.path === 'black-marble-fine');
+    expect(record).toMatchObject({
+      credit: expect.stringContaining('GHS-BUILT-S R2023A'),
+      license: expect.stringContaining('CC BY 4.0'),
+      urls: expect.arrayContaining([expect.stringContaining('GHS_BUILT_S_E2015')]),
+    });
   });
 
   it('has night-detail tiles at each quality, laid out as the renderer reads them', () => {

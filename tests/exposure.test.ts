@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { EXPOSURE, adaptExposure, exposureProfile, meterGlobe, targetExposure } from '../src/shared/timeline/exposure';
+import { EXPOSURE, adaptExposure, exposureProfile, meterGlobe, sampleExposure, targetExposure } from '../src/shared/timeline/exposure';
 import { buildTimeline, exposureAt } from '../src/shared/timeline/evaluate';
 import { leg, normalize, spec } from './helpers';
 
@@ -21,6 +21,48 @@ describe('exposure meter', () => {
     const wide = meterGlobe(camera, down, up, Math.tan(Math.PI / 3), [0, 0, 1]);
     expect(wide).toBeGreaterThan(0.1);
     expect(Math.abs(tight - wide)).toBeLessThan(0.1);
+  });
+
+  it('protects bright ground under the same sunlight and ignores its colour at night', () => {
+    const read = (value: number, z = 1) =>
+      meterGlobe(camera, down, up, 0.3, [0, 0, z], () => [value, value, value]);
+    expect(targetExposure(read(0.6))).toBeLessThan(targetExposure(read(0.01)));
+    expect(read(0.6, -1)).toBe(read(0.01, -1));
+  });
+
+  it('closes faster toward bright sunlight than it opens into shadow', () => {
+    const closing = Math.log(2 / adaptExposure(2, 1, 0.3));
+    const opening = Math.log(adaptExposure(1, 2, 0.3));
+    expect(closing).toBeGreaterThan(opening);
+    expect(adaptExposure(2, 1, 0)).toBe(2);
+  });
+
+  it('anticipates bright cloud banks without changing the first frame or the night side', () => {
+    const cover = () => 1;
+    const day = [0, 0, 1] as const;
+    const clear = meterGlobe(camera, down, up, 0.3, day);
+    const bright = meterGlobe(camera, down, up, 0.3, day, null, cover);
+    expect(targetExposure(bright)).toBeLessThan(targetExposure(clear));
+    expect(meterGlobe(camera, down, up, 0.3, down, null, cover)).toBeCloseTo(0.006);
+    const track = exposureProfile([clear, clear, clear, bright, bright], 4 / 30);
+    expect(track[0]).toBeCloseTo(targetExposure(clear));
+    expect(track[2]).toBeLessThan(track[0]!);
+    expect(track[4]).toBeGreaterThan(targetExposure(bright));
+  });
+
+  it('eases between samples without overshooting a reversal or a hold', () => {
+    const track = new Float32Array([1, 1.2, 2.2, 2.2, 0.62, 1]);
+    for (let i = 0; i < track.length - 1; i++) {
+      const a = track[i]!, b = track[i + 1]!;
+      expect(sampleExposure(track, i)).toBe(a);
+      for (let k = 1; k < 8; k++) {
+        const exposure = sampleExposure(track, i + k / 8);
+        expect(exposure).toBeGreaterThanOrEqual(Math.min(a, b));
+        expect(exposure).toBeLessThanOrEqual(Math.max(a, b));
+      }
+    }
+    expect(sampleExposure(track, -1)).toBe(1);
+    expect(sampleExposure(track, 50)).toBe(1);
   });
 
   it('puts the metered globe at middle grey within bounds', () => {
@@ -61,6 +103,18 @@ describe('journey exposure', () => {
       expect(e).toBeGreaterThanOrEqual(EXPOSURE.min);
       expect(e).toBeLessThanOrEqual(EXPOSURE.max);
     }
+  });
+
+  it('reuses a surface profile across 60 fps seeks and refreshes it when the map changes', () => {
+    const tl = buildTimeline(scene());
+    let reads = 0;
+    const sea = () => { reads++; return [0.01, 0.01, 0.01] as const; };
+    const start = exposureAt(tl, 0, sea);
+    const count = reads;
+    const later = exposureAt(tl, 121 / 60, sea);
+    expect(reads).toBe(count);
+    expect(exposureAt(tl, 0, () => [0.6, 0.6, 0.6])).toBeLessThan(start);
+    expect(exposureAt(tl, 121 / 60, sea)).toBe(later);
   });
 
   it('opens up for night: the arrival after dark is exposed longer than the morning departure', () => {

@@ -43,7 +43,6 @@ const JOURNEYS = {
 };
 const names = arg('journeys', 'lowsun,noon,globe').split(',');
 const SECONDS = [2, 3, 4, 5, 6, 7, 8, 9];
-const FPS = 30;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function call(method, p, { token, body } = {}) {
@@ -164,19 +163,19 @@ try {
           // Decode in the page that made it (the blob URL belongs to it), one frame at a time.
           const frames = [];
           for (const s of SECONDS) {
-            const data = await page.evaluate(async (src, f) => {
+            const data = await page.evaluate(async (src, seconds, fps) => {
               const v = document.createElement('video');
               v.muted = true;
               v.src = src;
               await new Promise((r, j) => { v.onloadeddata = r; v.onerror = j; });
-              v.currentTime = (f + 0.5) / 30;
+              v.currentTime = seconds + 0.5 / fps;
               await new Promise((r) => { v.onseeked = r; });
               const c = document.createElement('canvas');
               c.width = v.videoWidth;
               c.height = v.videoHeight;
               c.getContext('2d').drawImage(v, 0, 0);
               return c.toDataURL('image/png');
-            }, video, s * FPS);
+            }, video, s, state?.fps ?? 30);
             fs.writeFileSync(path.join(out, `${name}-${tier}-${samples}-${s}s-export.png`), Buffer.from(data.split(',')[1], 'base64'));
             const r = await compare(data, shots[key][s]);
             frames.push({ s, psnr: r.psnr, meanAbsDiff: r.meanAbsDiff });
